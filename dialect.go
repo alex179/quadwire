@@ -20,6 +20,7 @@ const (
 	DialectKimi      = "kimi"
 	DialectHunyuan   = "hunyuan"
 	DialectStepFun   = "stepfun"
+	DialectAzure     = "azure"
 )
 
 // DialectProfile describes wire-level differences for a resolved upstream dialect.
@@ -92,6 +93,13 @@ func dialectProfileOf(dialect string) DialectProfile {
 			ThinkingMode:  "effort",
 			WebSearchMode: "tool_web_search",
 		}
+	case DialectAzure:
+		return DialectProfile{
+			Name:          DialectAzure,
+			UseMaxTokens:  false,
+			ThinkingMode:  "effort",
+			WebSearchMode: "tool_web_search",
+		}
 	default:
 		return DialectProfile{
 			Name:          DialectOpenAI,
@@ -124,6 +132,8 @@ func InferDialect(baseURL, model string) string {
 			return DialectHunyuan
 		case strings.Contains(hostPath, "stepfun"):
 			return DialectStepFun
+		case strings.Contains(hostPath, ".openai.azure.com") || strings.Contains(hostPath, ".cognitiveservices.azure.com"):
+			return DialectAzure
 		case strings.Contains(hostPath, "anthropic"):
 			return DialectAnthropic
 		case strings.Contains(hostPath, "generativelanguage.googleapis") || strings.Contains(hostPath, "aiplatform.googleapis"):

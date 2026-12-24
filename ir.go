@@ -132,6 +132,12 @@ type Tool struct {
 	CacheControl json.RawMessage
 }
 
+// AudioOutputConfig configures audio synthesis output (voice and container format).
+type AudioOutputConfig struct {
+	Voice  string `json:"voice,omitempty"`
+	Format string `json:"format,omitempty"`
+}
+
 // Request is the IR: a parsed request from any protocol.
 type Request struct {
 	Model              string
@@ -164,6 +170,12 @@ type Request struct {
 	Seed               *int
 	PresencePenalty    *float64
 	FrequencyPenalty   *float64
+	Logprobs           *bool
+	TopLogprobs        *int
+	N                  *int
+	Modalities         []string
+	AudioOutput        *AudioOutputConfig
+	AnthropicBetas     []string
 	User               string
 	PreviousResponseID string
 	Store              *bool

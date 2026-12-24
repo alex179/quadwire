@@ -281,6 +281,15 @@ func DecodeWhole(proto string, body []byte) (*Resp, error) {
 			switch b.Type {
 			case "text":
 				textBuf.WriteString(b.Text)
+				if len(bytes.TrimSpace(b.Citations)) > 0 && string(bytes.TrimSpace(b.Citations)) != "null" {
+					resp.ServerBlocks = append(resp.ServerBlocks, Part{
+						Kind:       KServerBlock,
+						Sealed:     true,
+						SealedBy:   PAnthropic,
+						ServerType: "citations",
+						ServerRaw:  bytes.TrimSpace(b.Citations),
+					})
+				}
 			case "thinking":
 				thinkBuf.WriteString(b.Thinking)
 			case "tool_use":
@@ -339,6 +348,24 @@ func DecodeWhole(proto string, body []byte) (*Resp, error) {
 					thinkBuf.WriteString(p.Text)
 				case p.Text != "":
 					textBuf.WriteString(p.Text)
+				}
+				if len(p.ExecutableCode) > 0 {
+					resp.ServerBlocks = append(resp.ServerBlocks, Part{
+						Kind:       KServerBlock,
+						Sealed:     true,
+						SealedBy:   PGemini,
+						ServerType: "executable_code",
+						ServerRaw:  p.ExecutableCode,
+					})
+				}
+				if len(p.CodeExecutionResult) > 0 {
+					resp.ServerBlocks = append(resp.ServerBlocks, Part{
+						Kind:       KServerBlock,
+						Sealed:     true,
+						SealedBy:   PGemini,
+						ServerType: "code_execution_result",
+						ServerRaw:  p.CodeExecutionResult,
+					})
 				}
 			}
 		}
@@ -432,7 +459,20 @@ func EncodeWhole(proto string, resp *Resp) ([]byte, error) {
 		for _, c := range resp.Calls {
 			parts = append(parts, gPart{FunctionCall: &gFC{ID: c.ID, Name: c.Name, Args: validJSONObject(c.Arguments)}})
 		}
-		g := gResp{Candidates: []gCandidate{{Content: gContent{Role: "model", Parts: parts}, FinishReason: geminiFinishOf(resp.Finish)}}}
+		var grounding json.RawMessage
+		for _, sb := range resp.ServerBlocks {
+			if sb.SealedBy == PGemini && len(sb.ServerRaw) > 0 {
+				switch sb.ServerType {
+				case "executable_code":
+					parts = append(parts, gPart{ExecutableCode: sb.ServerRaw})
+				case "code_execution_result":
+					parts = append(parts, gPart{CodeExecutionResult: sb.ServerRaw})
+				case "grounding":
+					grounding = sb.ServerRaw
+				}
+			}
+		}
+		g := gResp{Candidates: []gCandidate{{Content: gContent{Role: "model", Parts: parts}, FinishReason: geminiFinishOf(resp.Finish), GroundingMetadata: grounding}}}
 		if resp.Usage.Counted {
 			g.UsageMetadata = &gUsage{
 				PromptTokenCount:        resp.Usage.Prompt,

@@ -208,3 +208,97 @@ func TestRealtimeMaxSessions(t *testing.T) {
 		t.Fatalf("expected 429 on second concurrent session, err=%v resp=%v", err, resp)
 	}
 }
+
+func TestRealtimeToolsVoiceInterruptAndPCMResampling(t *testing.T) {
+	// PCM16 24kHz -> 16kHz -> 24kHz resampling shape check
+	in := make([]byte, 480*2) // 20ms @ 24kHz = 480 samples
+	for i := range 480 {
+		v := uint16(int16(i * 10))
+		in[i*2] = byte(v)
+		in[i*2+1] = byte(v >> 8)
+	}
+	down := ResamplePCM16(in, 24000, 16000)
+	if len(down) != 320*2 {
+		t.Fatalf("downsampled bytes=%d, want 640", len(down))
+	}
+	up := ResamplePCM16(down, 16000, 24000)
+	if len(up) != 480*2 {
+		t.Fatalf("upsampled bytes=%d, want 960", len(up))
+	}
+
+	tr := newTranslator(qw.PResponses, qw.PGemini, "gemini-2.5-flash")
+	setupFrames := tr.ClientToUpstream([]byte(`{"type":"session.update","session":{"instructions":"sys","voice":"Puck","modalities":["audio","text"],"tools":[{"type":"function","name":"get_weather","description":"weather","parameters":{"type":"object"}}]}}`))
+	if len(setupFrames) != 1 || !strings.Contains(string(setupFrames[0]), `"functionDeclarations"`) || !strings.Contains(string(setupFrames[0]), `"Puck"`) {
+		t.Fatalf("unexpected setup translation: %s", setupFrames)
+	}
+
+	b6424 := ResamplePCM16Base64("", 24000, 16000)
+	_ = b6424
+	appendFrames := tr.ClientToUpstream([]byte(`{"type":"input_audio_buffer.append","audio":"` + func() string {
+		// 4 bytes = 2 samples -> downsamples to 1 or 2 samples
+		return "AAAAAA=="
+	}() + `"}`))
+	if len(appendFrames) != 1 || !strings.Contains(string(appendFrames[0]), `audio/pcm;rate=16000`) {
+		t.Fatalf("unexpected audio append translation: %s", appendFrames)
+	}
+
+	if cancelFrames := tr.ClientToUpstream([]byte(`{"type":"response.cancel"}`)); len(cancelFrames) != 1 || !strings.Contains(string(cancelFrames[0]), `"activityEnd"`) {
+		t.Fatalf("unexpected cancel translation: %s", cancelFrames)
+	}
+
+	upFrames := tr.UpstreamToClient([]byte(`{"serverContent":{"interrupted":true},"toolCall":{"functionCalls":[{"id":"c1","name":"get_weather","args":{"city":"BJ"}}]}}`))
+	joined := ""
+	for _, f := range upFrames {
+		joined += string(f) + "\n"
+	}
+	if !strings.Contains(joined, `"input_audio_buffer.speech_started"`) || !strings.Contains(joined, `"response.cancelled"`) || !strings.Contains(joined, `"function_call"`) {
+		t.Fatalf("unexpected upstream interrupt/tool translation: %s", joined)
+	}
+}
+
+func TestRealtimeAzureAuthAndDeploymentURL(t *testing.T) {
+	var gotURI, gotKey, gotAuth string
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotURI = r.URL.RequestURI()
+		gotKey = r.Header.Get("api-key")
+		gotAuth = r.Header.Get("Authorization")
+		c, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer c.Close(websocket.StatusNormalClosure, "")
+		_ = c.Write(r.Context(), websocket.MessageText, []byte(`{"type":"session.created"}`))
+		_, _, _ = c.Read(r.Context())
+	}))
+	defer up.Close()
+
+	px := NewProxy(Options{
+		BaseURL:         up.URL,
+		UpstreamProto:   qw.PResponses,
+		UpstreamDialect: qw.DialectAzure,
+		UpstreamAPIKey:  "az-ws-secret",
+		APIVersion:      "2024-10-01-preview",
+		OriginPatterns:  []string{"*"},
+	})
+	gw := httptest.NewServer(px)
+	defer gw.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	c, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(gw.URL, "http")+"/v1/realtime?model=gpt-4o-realtime", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, msg, err := c.Read(ctx)
+	if err != nil || !strings.Contains(string(msg), `"session.created"`) {
+		t.Fatalf("azure session failed: %q err=%v", msg, err)
+	}
+	_ = c.Close(websocket.StatusNormalClosure, "")
+
+	if !strings.HasPrefix(gotURI, "/openai/realtime?") || !strings.Contains(gotURI, "api-version=2024-10-01-preview") || !strings.Contains(gotURI, "deployment=gpt-4o-realtime") {
+		t.Fatalf("azure WS URI mismatch: %q", gotURI)
+	}
+	if gotKey != "az-ws-secret" || gotAuth != "" {
+		t.Fatalf("azure WS auth mismatch: api-key=%q auth=%q", gotKey, gotAuth)
+	}
+}

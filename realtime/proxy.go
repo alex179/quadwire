@@ -21,6 +21,7 @@ type Options struct {
 	UpstreamProto   string // PResponses/PChat (OpenAI Realtime) | PGemini (Gemini Live)
 	UpstreamDialect string
 	UpstreamAPIKey  string
+	APIVersion      string
 	UpstreamHeaders http.Header
 	MaxSessions     int
 	FactSink        qw.FactSink
@@ -111,13 +112,38 @@ func clientWSProto(r *http.Request) string {
 	return qw.PResponses
 }
 
-func upstreamWSURL(base, clientProto, upProto, clientPath, rawQuery string) string {
+func upstreamWSURL(base, clientProto, upProto, dialect, apiVersion, model, clientPath, rawQuery string) string {
 	wsBase := base
 	switch {
 	case strings.HasPrefix(wsBase, "https://"):
 		wsBase = "wss://" + strings.TrimPrefix(wsBase, "https://")
 	case strings.HasPrefix(wsBase, "http://"):
 		wsBase = "ws://" + strings.TrimPrefix(wsBase, "http://")
+	}
+	resolvedDialect := qw.ResolveDialect(dialect, base, model)
+	if resolvedDialect == qw.DialectAzure && upProto != qw.PGemini {
+		ver := apiVersion
+		if ver == "" {
+			if q, err := url.ParseQuery(rawQuery); err == nil {
+				ver = q.Get("api-version")
+			}
+		}
+		if ver == "" {
+			ver = "2024-10-01-preview"
+		}
+		q, _ := url.ParseQuery(rawQuery)
+		if q.Get("api-version") == "" {
+			q.Set("api-version", ver)
+		}
+		if model != "" && q.Get("deployment") == "" {
+			q.Set("deployment", model)
+		}
+		q.Del("model")
+		targetPath := wsBase + "/openai/realtime"
+		if enc := q.Encode(); enc != "" {
+			targetPath += "?" + enc
+		}
+		return targetPath
 	}
 	versioned := hasVerSuffix(wsBase)
 	var targetPath string
@@ -175,12 +201,14 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer release()
 
 	cProto := clientWSProto(r)
-	upURL := upstreamWSURL(p.base, cProto, p.upProto, r.URL.Path, r.URL.RawQuery)
+	model := r.URL.Query().Get("model")
+	resolvedDialect := qw.ResolveDialect(p.opts.UpstreamDialect, p.base, model)
+	upURL := upstreamWSURL(p.base, cProto, p.upProto, resolvedDialect, p.opts.APIVersion, model, r.URL.Path, r.URL.RawQuery)
 
 	hdr := make(http.Header)
 	for k, vals := range r.Header {
 		switch http.CanonicalHeaderKey(k) {
-		case "Host", "Connection", "Upgrade", "Sec-Websocket-Key", "Sec-Websocket-Version", "Sec-Websocket-Extensions", "Authorization", "X-Api-Key", "X-Goog-Api-Key":
+		case "Host", "Connection", "Upgrade", "Sec-Websocket-Key", "Sec-Websocket-Version", "Sec-Websocket-Extensions", "Authorization", "X-Api-Key", "X-Goog-Api-Key", "Api-Key":
 			continue
 		default:
 			for _, v := range vals {
@@ -194,19 +222,22 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if p.opts.UpstreamAPIKey != "" {
-		if p.upProto == qw.PGemini {
+		switch {
+		case resolvedDialect == qw.DialectAzure:
+			hdr.Set("api-key", p.opts.UpstreamAPIKey)
+		case p.upProto == qw.PGemini:
 			hdr.Set("x-goog-api-key", p.opts.UpstreamAPIKey)
-		} else {
+		default:
 			hdr.Set("Authorization", "Bearer "+p.opts.UpstreamAPIKey)
 		}
 	} else {
-		for _, h := range []string{"Authorization", "x-api-key", "x-goog-api-key"} {
+		for _, h := range []string{"Authorization", "x-api-key", "x-goog-api-key", "api-key"} {
 			if v := r.Header.Get(h); v != "" {
 				hdr.Set(h, v)
 			}
 		}
 	}
-	if p.upProto != qw.PGemini && hdr.Get("OpenAI-Beta") == "" {
+	if p.upProto != qw.PGemini && resolvedDialect != qw.DialectAzure && hdr.Get("OpenAI-Beta") == "" {
 		hdr.Set("OpenAI-Beta", "realtime=v1")
 	}
 
@@ -233,7 +264,6 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	defer clientConn.Close(websocket.StatusNormalClosure, "")
 
-	model := r.URL.Query().Get("model")
 	var usageMu sync.Mutex
 	var totalUsage qw.Usage
 

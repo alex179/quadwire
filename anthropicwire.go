@@ -32,6 +32,7 @@ type aBlock struct {
 	Content      json.RawMessage `json:"content,omitempty"`
 	IsError      bool            `json:"is_error,omitempty"`
 	Source       *aImageSource   `json:"source,omitempty"`
+	Citations    json.RawMessage `json:"citations,omitempty"`
 	CacheControl json.RawMessage `json:"cache_control,omitempty"`
 }
 
@@ -794,6 +795,51 @@ func buildAnthropic(r *Request) ([]byte, error) {
 	}
 	buf = append(buf, '}')
 	return buf, nil
+}
+
+func anthropicAutoBetas(r *Request) []string {
+	if r == nil {
+		return nil
+	}
+	seen := make(map[string]struct{}, 4)
+	var out []string
+	add := func(b string) {
+		b = strings.TrimSpace(b)
+		if b == "" {
+			return
+		}
+		if _, ok := seen[b]; ok {
+			return
+		}
+		seen[b] = struct{}{}
+		out = append(out, b)
+	}
+	for _, b := range r.AnthropicBetas {
+		add(b)
+	}
+	for _, p := range r.System {
+		if len(p.CacheControl) > 0 {
+			add("prompt-caching-2024-07-31")
+			break
+		}
+	}
+	for _, t := range r.Tools {
+		if len(t.CacheControl) > 0 {
+			add("prompt-caching-2024-07-31")
+			break
+		}
+	}
+	for _, m := range r.Messages {
+		for _, p := range m.Parts {
+			if len(p.CacheControl) > 0 {
+				add("prompt-caching-2024-07-31")
+			}
+			if p.Kind == KMedia && p.Media != nil && (p.Media.MediaType == "document" || strings.Contains(strings.ToLower(p.Media.MimeType), "pdf")) {
+				add("pdfs-2024-09-25")
+			}
+		}
+	}
+	return out
 }
 
 func mustJSON(v any) json.RawMessage {

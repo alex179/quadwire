@@ -333,3 +333,83 @@ func (w *rpmWindow) giveBack(now time.Time) {
 		}
 	}
 }
+
+// ---------------------------------------------------------------------------
+// tpmWindow: rolling 60s+1s token-per-minute window
+// ---------------------------------------------------------------------------
+
+type tpmEntry struct {
+	at     time.Time
+	tokens int
+}
+
+type tpmWindow struct {
+	mu      sync.Mutex
+	entries []tpmEntry
+	sum     int
+	limit   int
+	slack   time.Duration
+}
+
+func newTPM(limit int) *tpmWindow {
+	if limit < 0 {
+		limit = 0
+	}
+	return &tpmWindow{
+		limit: limit,
+		slack: time.Second,
+	}
+}
+
+func (w *tpmWindow) pruneLocked(now time.Time) {
+	span := time.Minute + w.slack
+	cut := 0
+	for cut < len(w.entries) && now.Sub(w.entries[cut].at) >= span {
+		w.sum -= w.entries[cut].tokens
+		cut++
+	}
+	if cut > 0 {
+		copy(w.entries, w.entries[cut:])
+		w.entries = w.entries[:len(w.entries)-cut]
+		if len(w.entries) == 0 {
+			w.sum = 0
+		}
+	}
+}
+
+func (w *tpmWindow) allow(now time.Time, est int) (bool, time.Duration) {
+	if w.limit <= 0 {
+		return true, 0
+	}
+	if est < 0 {
+		est = 0
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.pruneLocked(now)
+	if w.sum == 0 || w.sum+est <= w.limit {
+		return true, 0
+	}
+	open := w.entries[0].at.Add(time.Minute + w.slack)
+	wait := open.Sub(now)
+	if wait <= 0 {
+		wait = time.Millisecond
+	}
+	return false, wait
+}
+
+func (w *tpmWindow) add(now time.Time, tokens int) {
+	if w.limit <= 0 || tokens <= 0 {
+		return
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.pruneLocked(now)
+	w.entries = append(w.entries, tpmEntry{at: now, tokens: tokens})
+	w.sum += tokens
+}
+
+type tpmRefused struct{ retryAfter time.Duration }
+
+func (e *tpmRefused) Error() string             { return "tpm: token budget exhausted for the minute" }
+func (e *tpmRefused) RetryAfter() time.Duration { return e.retryAfter }

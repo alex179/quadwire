@@ -1,5 +1,33 @@
 # Changelog
 
+## v0.4.0: 2026-12-24
+
+- **Multi-Upstream Router, Model Rewriting & Failover (`router.go`, `forward.go`, `api.go`)**:
+  added `Options.Candidates` (`Candidate` struct with glob `Models`, `ModelMap`,
+  `Priority` tiers, weighted round-robin scheduling, shun-aware selection, and
+  automatic failover on `429`/`5xx`/transport errors) plus zero-unmarshal
+  `rewriteJSONModel` for passthrough alias rewriting.
+- **Azure OpenAI Dialect (`dialect.go`, `forward.go`, `embed.go`, `realtime/proxy.go`)**:
+  added `DialectAzure` with `.openai.azure.com`/`.cognitiveservices.azure.com`
+  detection, deployment URLs (`/openai/deployments/{model}/chat/completions`,
+  `/embeddings`, `/openai/v1/responses`), `api-version` routing, and `api-key` auth.
+- **TPM Rolling Window & Atomic Metrics (`lanes.go`, `stats.go`)**: added
+  `Options.TPMWindows` (`tpmWindow` rolling 61s token cap with failover / HTTP 429
+  `Retry-After`) and `Gateway.Stats()` (`GatewayStats` atomic snapshot). Bumped
+  `Version` to `"0.4.0"`.
+- **Protocol Field Completeness (`ir.go`, `chatwire.go`, `anthropicwire.go`, `geminiwire.go`, `wire.go`, `embed.go`)**:
+  added Chat `logprobs`/`top_logprobs`/`n`/`modalities`/`audio`/`metadata`; Gemini
+  `executableCode`/`codeExecutionResult` in stream & whole codecs; Anthropic whole
+  `citations` capture and automatic `anthropic-beta` injection (`pdfs-2024-09-25`,
+  `prompt-caching-2024-07-31`); and Gemini `taskType`/`title` plus OpenAI
+  token ID arrays (`InputTokens`) on embeddings.
+- **Realtime Tooling, Interrupts & PCM Resampling (`realtime/`)**: added linear
+  PCM16 24kHz <-> 16kHz resampler (`realtime/pcm.go`), OpenAI Realtime <-> Gemini
+  Live `tools`/`voice`/`modalities`, `input_audio_buffer.commit`, `response.cancel`
+  <-> `interrupted`, bidirectional tool responses/calls, and Azure Realtime support.
+- **CLI Flags (`cmd/quadwire-gw`)**: added `-dialect`, `-api-key`, `-max-body`,
+  `-tpm`, and `-stats-path`.
+
 ## v0.3.0: 2026-12-24
 
 - **Multi-Vendor Dialects (`dialect.go`)**: added `DialectAuto` plus 11 explicit

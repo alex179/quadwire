@@ -67,13 +67,19 @@ type cwReq struct {
 	ResponseFormat      json.RawMessage `json:"response_format,omitempty"`
 	ServiceTier         string          `json:"service_tier,omitempty"`
 	PromptCacheKey      string          `json:"prompt_cache_key,omitempty"`
-	Temperature         *float64        `json:"temperature,omitempty"`
-	TopP                *float64        `json:"top_p,omitempty"`
-	ParallelToolCalls   *bool           `json:"parallel_tool_calls,omitempty"`
-	Seed                *int            `json:"seed,omitempty"`
-	PresencePenalty     *float64        `json:"presence_penalty,omitempty"`
-	FrequencyPenalty    *float64        `json:"frequency_penalty,omitempty"`
-	User                string          `json:"user,omitempty"`
+	Temperature         *float64           `json:"temperature,omitempty"`
+	TopP                *float64           `json:"top_p,omitempty"`
+	ParallelToolCalls   *bool              `json:"parallel_tool_calls,omitempty"`
+	Seed                *int               `json:"seed,omitempty"`
+	PresencePenalty     *float64           `json:"presence_penalty,omitempty"`
+	FrequencyPenalty    *float64           `json:"frequency_penalty,omitempty"`
+	Logprobs            *bool              `json:"logprobs,omitempty"`
+	TopLogprobs         *int               `json:"top_logprobs,omitempty"`
+	N                   *int               `json:"n,omitempty"`
+	Modalities          []string           `json:"modalities,omitempty"`
+	Audio               *AudioOutputConfig `json:"audio,omitempty"`
+	Metadata            json.RawMessage    `json:"metadata,omitempty"`
+	User                string             `json:"user,omitempty"`
 }
 
 // Single-pass parse structs used by parseChat to avoid intermediate json.RawMessage copies.
@@ -236,13 +242,19 @@ type cwParseReq struct {
 	ResponseFormat      json.RawMessage `json:"response_format,omitempty"`
 	ServiceTier         string          `json:"service_tier,omitempty"`
 	PromptCacheKey      string          `json:"prompt_cache_key,omitempty"`
-	Temperature         *float64        `json:"temperature,omitempty"`
-	TopP                *float64        `json:"top_p,omitempty"`
-	ParallelToolCalls   *bool           `json:"parallel_tool_calls,omitempty"`
-	Seed                *int            `json:"seed,omitempty"`
-	PresencePenalty     *float64        `json:"presence_penalty,omitempty"`
-	FrequencyPenalty    *float64        `json:"frequency_penalty,omitempty"`
-	User                string          `json:"user,omitempty"`
+	Temperature         *float64           `json:"temperature,omitempty"`
+	TopP                *float64           `json:"top_p,omitempty"`
+	ParallelToolCalls   *bool              `json:"parallel_tool_calls,omitempty"`
+	Seed                *int               `json:"seed,omitempty"`
+	PresencePenalty     *float64           `json:"presence_penalty,omitempty"`
+	FrequencyPenalty    *float64           `json:"frequency_penalty,omitempty"`
+	Logprobs            *bool              `json:"logprobs,omitempty"`
+	TopLogprobs         *int               `json:"top_logprobs,omitempty"`
+	N                   *int               `json:"n,omitempty"`
+	Modalities          []string           `json:"modalities,omitempty"`
+	Audio               *AudioOutputConfig `json:"audio,omitempty"`
+	Metadata            json.RawMessage    `json:"metadata,omitempty"`
+	User                string             `json:"user,omitempty"`
 }
 
 type cwDelta struct {
@@ -397,6 +409,12 @@ func parseChat(body []byte) (*Request, error) {
 		Seed:              r.Seed,
 		PresencePenalty:   r.PresencePenalty,
 		FrequencyPenalty:  r.FrequencyPenalty,
+		Logprobs:          r.Logprobs,
+		TopLogprobs:       r.TopLogprobs,
+		N:                 r.N,
+		Modalities:        r.Modalities,
+		AudioOutput:       r.Audio,
+		Metadata:          r.Metadata,
 		User:              r.User,
 	}
 	if r.Thinking != nil {
@@ -930,6 +948,33 @@ func buildChatWithDialect(r *Request, dialect string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	buf = appendJSONBoolField(buf, "logprobs", r.Logprobs, &first)
+	buf = appendJSONIntField(buf, "top_logprobs", r.TopLogprobs, &first)
+	buf = appendJSONIntField(buf, "n", r.N, &first)
+	if len(r.Modalities) > 0 {
+		buf = appendJSONFieldKey(buf, "modalities", &first)
+		buf = append(buf, '[')
+		for i, mod := range r.Modalities {
+			if i > 0 {
+				buf = append(buf, ',')
+			}
+			buf = appendJSONString(buf, mod)
+		}
+		buf = append(buf, ']')
+	}
+	if r.AudioOutput != nil && (r.AudioOutput.Voice != "" || r.AudioOutput.Format != "") {
+		buf = appendJSONFieldKey(buf, "audio", &first)
+		buf = append(buf, '{')
+		af := true
+		if r.AudioOutput.Voice != "" {
+			buf = appendJSONStringField(buf, "voice", r.AudioOutput.Voice, &af)
+		}
+		if r.AudioOutput.Format != "" {
+			buf = appendJSONStringField(buf, "format", r.AudioOutput.Format, &af)
+		}
+		buf = append(buf, '}')
+	}
+	buf = appendJSONRawField(buf, "metadata", r.Metadata, &first)
 	if r.User != "" {
 		buf = appendJSONStringField(buf, "user", r.User, &first)
 	}

@@ -16,9 +16,14 @@ type roundTripper interface {
 }
 
 func newChain(windows map[string]*rpmWindow, base roundTripper, stall, shunTick time.Duration) roundTripper {
+	chain, _ := newChainWithShun(windows, base, stall, shunTick)
+	return chain
+}
+
+func newChainWithShun(windows map[string]*rpmWindow, base roundTripper, stall, shunTick time.Duration) (roundTripper, *codexSocket) {
 	st := &stallGuard{next: base, stall: stall}
 	cs := &codexSocket{next: st, shun: map[string]time.Time{}, tick: shunTick, bigMax: 1 << 20}
-	return &rpmTransport{next: cs, windows: windows}
+	return &rpmTransport{next: cs, windows: windows}, cs
 }
 
 // ---------------------------------------------------------------------------

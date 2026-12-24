@@ -8,10 +8,12 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"log"
 	"net/http"
+	"os"
 	"os/signal"
 	"syscall"
 	"time"
@@ -23,29 +25,52 @@ func main() {
 	addr := flag.String("addr", "127.0.0.1:8080", "listen address")
 	upstream := flag.String("upstream", "https://api.openai.com", "upstream origin")
 	proto := flag.String("proto", string(qw.PChat), "upstream protocol: chat|anthropic|gemini|responses")
+	dialect := flag.String("dialect", "", "upstream vendor dialect (empty = auto-detect)")
+	apiKey := flag.String("api-key", os.Getenv("QUADWIRE_UPSTREAM_KEY"), "upstream API key (or QUADWIRE_UPSTREAM_KEY)")
 	facts := flag.String("facts", "", "fact sink directory (empty = ./quadwire-facts)")
 	slots := flag.Int("key-concurrency", 0, "per-key slot count (0 = unlimited)")
 	sessions := flag.Int("max-sessions", 0, "per-key conversation cap (0 = unlimited)")
 	rpm := flag.Int("rpm", 0, "requests per minute under the empty who (0 = unlimited)")
+	tpm := flag.Int("tpm", 0, "tokens per minute under the empty who (0 = unlimited)")
+	maxBody := flag.Int64("max-body", 0, "max request body bytes (0 = 32 MiB)")
+	statsPath := flag.String("stats-path", "", "optional HTTP GET endpoint returning gateway stats JSON")
 	flag.Parse()
 
 	opts := qw.Options{
-		BaseURL:        *upstream,
-		UpstreamProto:  *proto,
-		DataDir:        *facts,
-		KeyConcurrency: *slots,
-		MaxSessions:    *sessions,
+		BaseURL:         *upstream,
+		UpstreamProto:   *proto,
+		UpstreamDialect: *dialect,
+		UpstreamAPIKey:  *apiKey,
+		DataDir:         *facts,
+		KeyConcurrency:  *slots,
+		MaxSessions:     *sessions,
+		MaxBodyBytes:    *maxBody,
 	}
 	if *rpm > 0 {
 		opts.RPMWindows = map[string]int{"": *rpm}
+	}
+	if *tpm > 0 {
+		opts.TPMWindows = map[string]int{"": *tpm}
 	}
 
 	g := qw.NewGateway(opts)
 	defer g.Close()
 
+	var handler http.Handler = g
+	if *statsPath != "" {
+		handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodGet && r.URL.Path == *statsPath {
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(g.Stats())
+				return
+			}
+			g.ServeHTTP(w, r)
+		})
+	}
+
 	srv := &http.Server{
 		Addr:              *addr,
-		Handler:           g,
+		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)

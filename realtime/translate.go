@@ -44,8 +44,16 @@ func (t *wsTranslator) openAIToGeminiClient(frame []byte) [][]byte {
 		Type    string `json:"type"`
 		Audio   string `json:"audio,omitempty"`
 		Session *struct {
-			Model        string `json:"model,omitempty"`
-			Instructions string `json:"instructions,omitempty"`
+			Model        string   `json:"model,omitempty"`
+			Instructions string   `json:"instructions,omitempty"`
+			Modalities   []string `json:"modalities,omitempty"`
+			Voice        string   `json:"voice,omitempty"`
+			Tools        []struct {
+				Type        string          `json:"type,omitempty"`
+				Name        string          `json:"name,omitempty"`
+				Description string          `json:"description,omitempty"`
+				Parameters  json.RawMessage `json:"parameters,omitempty"`
+			} `json:"tools,omitempty"`
 		} `json:"session,omitempty"`
 		Item *struct {
 			Type    string `json:"type,omitempty"`
@@ -74,9 +82,50 @@ func (t *wsTranslator) openAIToGeminiClient(frame []byte) [][]byte {
 			m = "models/" + m
 		}
 		setup := map[string]any{"model": m}
-		if ev.Session != nil && ev.Session.Instructions != "" {
-			setup["systemInstruction"] = map[string]any{
-				"parts": []map[string]any{{"text": ev.Session.Instructions}},
+		if ev.Session != nil {
+			if ev.Session.Instructions != "" {
+				setup["systemInstruction"] = map[string]any{
+					"parts": []map[string]any{{"text": ev.Session.Instructions}},
+				}
+			}
+			var decls []map[string]any
+			for _, tool := range ev.Session.Tools {
+				if tool.Name == "" || (tool.Type != "" && tool.Type != "function") {
+					continue
+				}
+				d := map[string]any{"name": tool.Name}
+				if tool.Description != "" {
+					d["description"] = tool.Description
+				}
+				if len(tool.Parameters) > 0 {
+					d["parameters"] = tool.Parameters
+				}
+				decls = append(decls, d)
+			}
+			if len(decls) > 0 {
+				setup["tools"] = []map[string]any{{"functionDeclarations": decls}}
+			}
+			genCfg := map[string]any{}
+			if len(ev.Session.Modalities) > 0 {
+				mods := make([]string, 0, len(ev.Session.Modalities))
+				for _, mod := range ev.Session.Modalities {
+					if u := strings.ToUpper(strings.TrimSpace(mod)); u != "" {
+						mods = append(mods, u)
+					}
+				}
+				if len(mods) > 0 {
+					genCfg["responseModalities"] = mods
+				}
+			}
+			if ev.Session.Voice != "" {
+				genCfg["speechConfig"] = map[string]any{
+					"voiceConfig": map[string]any{
+						"prebuiltVoiceConfig": map[string]any{"voiceName": ev.Session.Voice},
+					},
+				}
+			}
+			if len(genCfg) > 0 {
+				setup["generationConfig"] = genCfg
 			}
 		}
 		b, _ := json.Marshal(map[string]any{"setup": setup})
@@ -88,12 +137,21 @@ func (t *wsTranslator) openAIToGeminiClient(frame []byte) [][]byte {
 		b, _ := json.Marshal(map[string]any{
 			"realtimeInput": map[string]any{
 				"mediaChunks": []map[string]any{{
-					"mimeType": "audio/pcm;rate=24000",
-					"data":     ev.Audio,
+					"mimeType": "audio/pcm;rate=16000",
+					"data":     ResamplePCM16Base64(ev.Audio, 24000, 16000),
 				}},
 			},
 		})
 		return [][]byte{b}
+	case "input_audio_buffer.commit":
+		b, _ := json.Marshal(map[string]any{
+			"clientContent": map[string]any{
+				"turnComplete": true,
+			},
+		})
+		return [][]byte{b}
+	case "response.cancel":
+		return [][]byte{[]byte(`{"realtimeInput":{"activityEnd":{}}}`)}
 	case "conversation.item.create":
 		if ev.Item == nil {
 			return nil
@@ -152,6 +210,7 @@ func (t *wsTranslator) geminiToOpenAIUpstream(frame []byte) [][]byte {
 		SetupComplete *struct{} `json:"setupComplete,omitempty"`
 		ServerContent *struct {
 			TurnComplete bool `json:"turnComplete,omitempty"`
+			Interrupted  bool `json:"interrupted,omitempty"`
 			ModelTurn    *struct {
 				Parts []struct {
 					Text       string `json:"text,omitempty"`
@@ -217,6 +276,10 @@ func (t *wsTranslator) geminiToOpenAIUpstream(frame []byte) [][]byte {
 			out = append(out, b)
 		}
 	}
+	if msg.ServerContent != nil && msg.ServerContent.Interrupted {
+		out = append(out, []byte(`{"type":"input_audio_buffer.speech_started"}`))
+		out = append(out, []byte(`{"type":"response.cancelled"}`))
+	}
 	if msg.ServerContent != nil && msg.ServerContent.TurnComplete {
 		resp := map[string]any{"status": "completed"}
 		if msg.UsageMetadata != nil {
@@ -243,6 +306,23 @@ func (t *wsTranslator) geminiToOpenAIClient(frame []byte) [][]byte {
 					Text string `json:"text"`
 				} `json:"parts"`
 			} `json:"systemInstruction,omitempty"`
+			Tools []struct {
+				FunctionDeclarations []struct {
+					Name        string          `json:"name"`
+					Description string          `json:"description,omitempty"`
+					Parameters  json.RawMessage `json:"parameters,omitempty"`
+				} `json:"functionDeclarations,omitempty"`
+			} `json:"tools,omitempty"`
+			GenerationConfig *struct {
+				ResponseModalities []string `json:"responseModalities,omitempty"`
+				SpeechConfig       *struct {
+					VoiceConfig *struct {
+						PrebuiltVoiceConfig *struct {
+							VoiceName string `json:"voiceName,omitempty"`
+						} `json:"prebuiltVoiceConfig,omitempty"`
+					} `json:"voiceConfig,omitempty"`
+				} `json:"speechConfig,omitempty"`
+			} `json:"generationConfig,omitempty"`
 		} `json:"setup,omitempty"`
 		ClientContent *struct {
 			TurnComplete bool `json:"turnComplete,omitempty"`
@@ -255,9 +335,17 @@ func (t *wsTranslator) geminiToOpenAIClient(frame []byte) [][]byte {
 		} `json:"clientContent,omitempty"`
 		RealtimeInput *struct {
 			MediaChunks []struct {
-				Data string `json:"data"`
+				MimeType string `json:"mimeType,omitempty"`
+				Data     string `json:"data"`
 			} `json:"mediaChunks,omitempty"`
 		} `json:"realtimeInput,omitempty"`
+		ToolResponse *struct {
+			FunctionResponses []struct {
+				ID       string          `json:"id,omitempty"`
+				Name     string          `json:"name,omitempty"`
+				Response json.RawMessage `json:"response,omitempty"`
+			} `json:"functionResponses,omitempty"`
+		} `json:"toolResponse,omitempty"`
 	}
 	if json.Unmarshal(frame, &msg) != nil {
 		return nil
@@ -272,15 +360,64 @@ func (t *wsTranslator) geminiToOpenAIClient(frame []byte) [][]byte {
 			}
 			sess["instructions"] = sb.String()
 		}
+		var tools []map[string]any
+		for _, tg := range msg.Setup.Tools {
+			for _, fn := range tg.FunctionDeclarations {
+				entry := map[string]any{"type": "function", "name": fn.Name}
+				if fn.Description != "" {
+					entry["description"] = fn.Description
+				}
+				if len(fn.Parameters) > 0 {
+					entry["parameters"] = fn.Parameters
+				}
+				tools = append(tools, entry)
+			}
+		}
+		if len(tools) > 0 {
+			sess["tools"] = tools
+		}
+		if gc := msg.Setup.GenerationConfig; gc != nil {
+			if len(gc.ResponseModalities) > 0 {
+				mods := make([]string, 0, len(gc.ResponseModalities))
+				for _, m := range gc.ResponseModalities {
+					if low := strings.ToLower(strings.TrimSpace(m)); low != "" {
+						mods = append(mods, low)
+					}
+				}
+				if len(mods) > 0 {
+					sess["modalities"] = mods
+				}
+			}
+			if gc.SpeechConfig != nil && gc.SpeechConfig.VoiceConfig != nil && gc.SpeechConfig.VoiceConfig.PrebuiltVoiceConfig != nil && gc.SpeechConfig.VoiceConfig.PrebuiltVoiceConfig.VoiceName != "" {
+				sess["voice"] = gc.SpeechConfig.VoiceConfig.PrebuiltVoiceConfig.VoiceName
+			}
+		}
 		b, _ := json.Marshal(map[string]any{"type": "session.update", "session": sess})
 		out = append(out, b)
 	}
 	if msg.RealtimeInput != nil {
 		for _, ch := range msg.RealtimeInput.MediaChunks {
 			if ch.Data != "" {
-				b, _ := json.Marshal(map[string]any{"type": "input_audio_buffer.append", "audio": ch.Data})
+				audioData := ch.Data
+				if strings.Contains(ch.MimeType, "16000") {
+					audioData = ResamplePCM16Base64(audioData, 16000, 24000)
+				}
+				b, _ := json.Marshal(map[string]any{"type": "input_audio_buffer.append", "audio": audioData})
 				out = append(out, b)
 			}
+		}
+	}
+	if msg.ToolResponse != nil {
+		for _, fr := range msg.ToolResponse.FunctionResponses {
+			b, _ := json.Marshal(map[string]any{
+				"type": "conversation.item.create",
+				"item": map[string]any{
+					"type":    "function_call_output",
+					"call_id": fr.ID,
+					"output":  string(fr.Response),
+				},
+			})
+			out = append(out, b)
 		}
 	}
 	if msg.ClientContent != nil {
@@ -316,6 +453,12 @@ func (t *wsTranslator) openAIToGeminiUpstream(frame []byte) [][]byte {
 	var ev struct {
 		Type  string `json:"type"`
 		Delta string `json:"delta,omitempty"`
+		Item  *struct {
+			Type      string `json:"type,omitempty"`
+			CallID    string `json:"call_id,omitempty"`
+			Name      string `json:"name,omitempty"`
+			Arguments string `json:"arguments,omitempty"`
+		} `json:"item,omitempty"`
 	}
 	if json.Unmarshal(frame, &ev) != nil {
 		return nil
@@ -341,6 +484,28 @@ func (t *wsTranslator) openAIToGeminiUpstream(frame []byte) [][]byte {
 			},
 		})
 		return [][]byte{b}
+	case "response.output_item.done":
+		if ev.Item != nil && ev.Item.Type == "function_call" {
+			var args any = map[string]any{}
+			if ev.Item.Arguments != "" {
+				var parsed any
+				if json.Unmarshal([]byte(ev.Item.Arguments), &parsed) == nil {
+					args = parsed
+				}
+			}
+			b, _ := json.Marshal(map[string]any{
+				"toolCall": map[string]any{
+					"functionCalls": []map[string]any{{
+						"id":   ev.Item.CallID,
+						"name": ev.Item.Name,
+						"args": args,
+					}},
+				},
+			})
+			return [][]byte{b}
+		}
+	case "response.cancelled":
+		return [][]byte{[]byte(`{"serverContent":{"interrupted":true}}`)}
 	case "response.done":
 		return [][]byte{[]byte(`{"serverContent":{"turnComplete":true}}`)}
 	}

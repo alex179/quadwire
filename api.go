@@ -19,7 +19,7 @@ import (
 // transport chain, the IR — is internal; a caller configures and runs it.
 
 // Version is the SDK version.
-const Version = "0.2.0"
+const Version = "0.4.0"
 
 // defaultMaxBodyBytes caps incoming request bodies at 32 MiB.
 const defaultMaxBodyBytes int64 = 32 << 20
@@ -69,16 +69,25 @@ type Options struct {
 	// UpstreamProto is what the default candidate speaks. Empty means PChat.
 	UpstreamProto string
 	// UpstreamDialect selects a vendor dialect (openai, anthropic, gemini,
-	// deepseek, qwen, doubao, minimax, glm, kimi, hunyuan, stepfun).
+	// deepseek, qwen, doubao, minimax, glm, kimi, hunyuan, stepfun, azure).
 	// Empty auto-detects from BaseURL and Model.
 	UpstreamDialect string
 	// MaxBodyBytes caps incoming request body size. Zero or negative means 32 MiB.
 	MaxBodyBytes int64
 	// UpstreamAPIKey is an optional API key injected onto upstream requests.
 	UpstreamAPIKey string
+	// UpstreamHeaders supplies extra static headers copied onto upstream requests.
+	UpstreamHeaders http.Header
 	// ProviderName labels the upstream provider in Record rows and fallback
-	// RPM routing. Empty defaults to the host of BaseURL.
+	// RPM/TPM routing. Empty defaults to the host of BaseURL.
 	ProviderName string
+	// Candidates configures multi-upstream model routing, priority/weight
+	// scheduling, model alias rewriting, and automatic failover. When empty,
+	// a single default candidate is built from BaseURL/Upstream* fields.
+	Candidates []Candidate
+	// TPMWindows maps a provider key/account (candidate name or X-Quadwire-Who)
+	// to its rolling tokens-per-minute cap.
+	TPMWindows map[string]int
 }
 
 // rtAdapter lifts an http.RoundTripper onto the internal chain interface.
@@ -91,20 +100,24 @@ func (a rtAdapter) RoundTrip(r *http.Request) (*http.Response, error) {
 // Gateway is the runtime: the guard chain, the IR seam, and the attempt
 // loop, wired from Options.
 type Gateway struct {
-	slots          *keySlotGate
-	sessions       *sessionCap
-	rt             roundTripper
-	ownTransport   *http.Transport
-	facts          FactSink
-	base           string
-	chain          roundTripper
+	slots           *keySlotGate
+	sessions        *sessionCap
+	rt              roundTripper
+	ownTransport    *http.Transport
+	facts           FactSink
+	base            string
+	chain           roundTripper
+	shunner         *codexSocket
+	router          *candidateRouter
+	tpmWindows      map[string]*tpmWindow
+	metrics         gatewayMetrics
 	upstreamProto   string
 	upstreamDialect string
-	provider       string
-	upstreamAPIKey string
-	maxBodyBytes   int64
-	h              http.Handler
-	idSeq          atomic.Uint64
+	provider        string
+	upstreamAPIKey  string
+	maxBodyBytes    int64
+	h               http.Handler
+	idSeq           atomic.Uint64
 }
 
 // NewGateway wires the runtime.
@@ -152,19 +165,38 @@ func NewGateway(o Options) *Gateway {
 	for who, limit := range o.RPMWindows {
 		windows[who] = newRPM(limit)
 	}
+	tpmWins := map[string]*tpmWindow{}
+	for who, limit := range o.TPMWindows {
+		tpmWins[who] = newTPM(limit)
+	}
+	cands := o.Candidates
+	if len(cands) == 0 {
+		cands = []Candidate{{
+			Name:    provider,
+			BaseURL: o.BaseURL,
+			Proto:   o.UpstreamProto,
+			Dialect: o.UpstreamDialect,
+			APIKey:  o.UpstreamAPIKey,
+			Headers: o.UpstreamHeaders,
+		}}
+	}
+	chain, shunner := newChainWithShun(windows, rtAdapter{rt: rt}, o.Stall, o.ShunTick)
 	g := &Gateway{
-		slots:          newKeySlotGate(),
-		sessions:       &sessionCap{caps: map[string]int{}, out: map[string]int{}},
-		rt:             rtAdapter{rt: rt},
-		ownTransport:   ownTR,
-		facts:          o.FactSink,
-		base:           o.BaseURL,
+		slots:           newKeySlotGate(),
+		sessions:        &sessionCap{caps: map[string]int{}, out: map[string]int{}},
+		rt:              rtAdapter{rt: rt},
+		ownTransport:    ownTR,
+		facts:           o.FactSink,
+		base:            o.BaseURL,
 		upstreamProto:   o.UpstreamProto,
 		upstreamDialect: o.UpstreamDialect,
-		provider:       provider,
-		upstreamAPIKey: o.UpstreamAPIKey,
-		maxBodyBytes:   maxBody,
-		chain:          newChain(windows, rtAdapter{rt: rt}, o.Stall, o.ShunTick),
+		provider:        provider,
+		upstreamAPIKey:  o.UpstreamAPIKey,
+		maxBodyBytes:    maxBody,
+		chain:           chain,
+		shunner:         shunner,
+		router:          newCandidateRouter(cands),
+		tpmWindows:      tpmWins,
 	}
 	if g.facts == nil {
 		dir := o.DataDir
@@ -264,6 +296,7 @@ func (g *Gateway) record(a attempt, stream bool, u *Usage) {
 	}
 	if u != nil {
 		rec.Usage = *u
+		g.metrics.addUsage(u)
 	}
 	g.facts.Record(rec)
 }

@@ -9,13 +9,15 @@ import (
 // Google Gemini wire codec.
 
 type gPart struct {
-	Text             string       `json:"text,omitempty"`
-	Thought          *bool        `json:"thought,omitempty"`
-	ThoughtSignature string       `json:"thoughtSignature,omitempty"`
-	FunctionCall     *gFC         `json:"functionCall,omitempty"`
-	FunctionResponse *gFR         `json:"functionResponse,omitempty"`
-	Data             *gInlineData `json:"inlineData,omitempty"`
-	FileData         *gFileData   `json:"fileData,omitempty"`
+	Text                string          `json:"text,omitempty"`
+	Thought             *bool           `json:"thought,omitempty"`
+	ThoughtSignature    string          `json:"thoughtSignature,omitempty"`
+	FunctionCall        *gFC            `json:"functionCall,omitempty"`
+	FunctionResponse    *gFR            `json:"functionResponse,omitempty"`
+	Data                *gInlineData    `json:"inlineData,omitempty"`
+	FileData            *gFileData      `json:"fileData,omitempty"`
+	ExecutableCode      json.RawMessage `json:"executableCode,omitempty"`
+	CodeExecutionResult json.RawMessage `json:"codeExecutionResult,omitempty"`
 }
 
 type gFC struct {
@@ -296,6 +298,10 @@ func geminiMsgHasParts(parts []Part) bool {
 			if p.Media != nil && (p.Media.Data != "" || p.Media.URL != "" || p.Media.FileID != "") {
 				return true
 			}
+		case KServerBlock:
+			if (p.SealedBy == "" || p.SealedBy == PGemini) && (p.ServerType == "executable_code" || p.ServerType == "code_execution_result") && len(p.ServerRaw) > 0 {
+				return true
+			}
 		}
 	}
 	return false
@@ -499,6 +505,30 @@ func buildGemini(r *Request) ([]byte, error) {
 				buf = appendJSONFieldKey(buf, "response", &frFirst)
 				buf = appendJSONValidObjectOrWrap(buf, p.Result.Content)
 				buf = append(buf, "}}"...)
+			case KServerBlock:
+				if (p.SealedBy == "" || p.SealedBy == PGemini) && len(bytes.TrimSpace(p.ServerRaw)) > 0 {
+					raw := bytes.TrimSpace(p.ServerRaw)
+					switch p.ServerType {
+					case "executable_code":
+						if !pFirst {
+							buf = append(buf, ',')
+						} else {
+							pFirst = false
+						}
+						buf = append(buf, `{"executableCode":`...)
+						buf = append(buf, raw...)
+						buf = append(buf, '}')
+					case "code_execution_result":
+						if !pFirst {
+							buf = append(buf, ',')
+						} else {
+							pFirst = false
+						}
+						buf = append(buf, `{"codeExecutionResult":`...)
+						buf = append(buf, raw...)
+						buf = append(buf, '}')
+					}
+				}
 			}
 		}
 		buf = append(buf, "]}"...)
@@ -737,6 +767,12 @@ func (d *geminiStreamDecoder) Feed(_ string, data []byte) ([]Delta, error) {
 				})
 			case p.Text != "":
 				d.ds = append(d.ds, Delta{Kind: KText, Text: p.Text})
+			}
+			if len(p.ExecutableCode) > 0 {
+				d.ds = append(d.ds, Delta{Kind: KServerBlock, SignedBy: PGemini, ServerType: "executable_code", ServerRaw: p.ExecutableCode})
+			}
+			if len(p.CodeExecutionResult) > 0 {
+				d.ds = append(d.ds, Delta{Kind: KServerBlock, SignedBy: PGemini, ServerType: "code_execution_result", ServerRaw: p.CodeExecutionResult})
 			}
 		}
 		if cand.FinishReason != "" {

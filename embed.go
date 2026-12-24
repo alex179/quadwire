@@ -12,8 +12,11 @@ import (
 type EmbedRequest struct {
 	Model          string
 	Inputs         []string
+	InputTokens    [][]int
 	Dimensions     *int
 	EncodingFormat string
+	TaskType       string
+	Title          string
 	User           string
 }
 
@@ -64,6 +67,8 @@ func ParseEmbed(proto string, body []byte) (*EmbedRequest, error) {
 	case PGemini:
 		var g struct {
 			Model                string `json:"model"`
+			TaskType             string `json:"taskType"`
+			Title                string `json:"title"`
 			OutputDimensionality *int   `json:"outputDimensionality"`
 			Content              *struct {
 				Parts []struct {
@@ -72,6 +77,8 @@ func ParseEmbed(proto string, body []byte) (*EmbedRequest, error) {
 			} `json:"content"`
 			Requests []struct {
 				Model                string `json:"model"`
+				TaskType             string `json:"taskType"`
+				Title                string `json:"title"`
 				OutputDimensionality *int   `json:"outputDimensionality"`
 				Content              struct {
 					Parts []struct {
@@ -86,6 +93,8 @@ func ParseEmbed(proto string, body []byte) (*EmbedRequest, error) {
 		req := &EmbedRequest{
 			Model:      strings.TrimPrefix(g.Model, "models/"),
 			Dimensions: g.OutputDimensionality,
+			TaskType:   g.TaskType,
+			Title:      g.Title,
 		}
 		if len(g.Requests) > 0 {
 			req.Inputs = make([]string, 0, len(g.Requests))
@@ -95,6 +104,12 @@ func ParseEmbed(proto string, body []byte) (*EmbedRequest, error) {
 				}
 				if req.Dimensions == nil && sub.OutputDimensionality != nil {
 					req.Dimensions = sub.OutputDimensionality
+				}
+				if req.TaskType == "" && sub.TaskType != "" {
+					req.TaskType = sub.TaskType
+				}
+				if req.Title == "" && sub.Title != "" {
+					req.Title = sub.Title
 				}
 				var sb strings.Builder
 				for _, p := range sub.Content.Parts {
@@ -141,7 +156,17 @@ func ParseEmbed(proto string, body []byte) (*EmbedRequest, error) {
 			if err := json.Unmarshal(c.Input, &arr); err == nil {
 				req.Inputs = arr
 			} else {
-				req.Inputs = []string{string(c.Input)}
+				var tokBatch [][]int
+				if err := json.Unmarshal(c.Input, &tokBatch); err == nil {
+					req.InputTokens = tokBatch
+				} else {
+					var tokSingle []int
+					if err := json.Unmarshal(c.Input, &tokSingle); err == nil {
+						req.InputTokens = [][]int{tokSingle}
+					} else {
+						req.Inputs = []string{string(c.Input)}
+					}
+				}
 			}
 		}
 		return req, nil
@@ -163,11 +188,13 @@ func BuildEmbed(proto string, r *EmbedRequest) ([]byte, error) {
 				Content struct {
 					Parts []gPart `json:"parts"`
 				} `json:"content"`
-				OutputDimensionality *int `json:"outputDimensionality,omitempty"`
+				TaskType             string `json:"taskType,omitempty"`
+				Title                string `json:"title,omitempty"`
+				OutputDimensionality *int   `json:"outputDimensionality,omitempty"`
 			}
 			reqs := make([]gSub, 0, len(r.Inputs))
 			for _, in := range r.Inputs {
-				sub := gSub{Model: model, OutputDimensionality: r.Dimensions}
+				sub := gSub{Model: model, TaskType: r.TaskType, Title: r.Title, OutputDimensionality: r.Dimensions}
 				sub.Content.Parts = []gPart{{Text: in}}
 				reqs = append(reqs, sub)
 			}
@@ -184,13 +211,21 @@ func BuildEmbed(proto string, r *EmbedRequest) ([]byte, error) {
 			Content struct {
 				Parts []gPart `json:"parts"`
 			} `json:"content"`
-			OutputDimensionality *int `json:"outputDimensionality,omitempty"`
-		}{Model: model, OutputDimensionality: r.Dimensions}
+			TaskType             string `json:"taskType,omitempty"`
+			Title                string `json:"title,omitempty"`
+			OutputDimensionality *int   `json:"outputDimensionality,omitempty"`
+		}{Model: model, TaskType: r.TaskType, Title: r.Title, OutputDimensionality: r.Dimensions}
 		out.Content.Parts = []gPart{{Text: txt}}
 		return json.Marshal(out)
 	case PChat, PResponses, PAnthropic, "":
 		var inputVal any
-		if len(r.Inputs) == 1 {
+		if len(r.InputTokens) > 0 {
+			if len(r.InputTokens) == 1 {
+				inputVal = r.InputTokens[0]
+			} else {
+				inputVal = r.InputTokens
+			}
+		} else if len(r.Inputs) == 1 {
 			inputVal = r.Inputs[0]
 		} else if len(r.Inputs) > 1 {
 			inputVal = r.Inputs
@@ -326,6 +361,30 @@ func EncodeEmbedResp(proto string, resp *EmbedResp) ([]byte, error) {
 		return json.Marshal(out)
 	}
 	return nil, errProto
+}
+
+func embedUpstreamURLForCandidate(c *Candidate, proto, clientPath, rawQuery, model string, batch bool) string {
+	base := ""
+	dialect := ""
+	apiVer := ""
+	if c != nil {
+		base = c.BaseURL
+		dialect = c.Dialect
+		apiVer = c.APIVersion
+	}
+	trimmedBase := strings.TrimRight(base, "/")
+	if ResolveDialect(dialect, trimmedBase, model) == DialectAzure && proto != PGemini {
+		ver := azureAPIVersion(apiVer, rawQuery)
+		dep := model
+		if dep == "" {
+			dep = "embedding"
+		}
+		if strings.Contains(trimmedBase, "/openai/deployments/") {
+			return trimmedBase + "/embeddings?api-version=" + url.QueryEscape(ver)
+		}
+		return trimmedBase + "/openai/deployments/" + url.PathEscape(dep) + "/embeddings?api-version=" + url.QueryEscape(ver)
+	}
+	return embedUpstreamURL(trimmedBase, proto, clientPath, rawQuery, model, batch)
 }
 
 func embedUpstreamURL(base, proto, clientPath, rawQuery, model string, batch bool) string {

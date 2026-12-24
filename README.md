@@ -56,7 +56,14 @@ http.Handle("/v1/", g)
 | `BuildWithDialect(proto, dialect, req)` | IR -> vendor-tailored wire request |
 | `ParseEmbed(proto, body)` / `BuildEmbed(proto, req)` | Bidirectional OpenAI <-> Gemini embeddings IR |
 
-`proto` is one of `PChat`, `PAnthropic`, `PGemini`, `PResponses`. `Options.UpstreamDialect` defaults to `DialectAuto` (inferred from `BaseURL` and model name, or explicit across `DialectOpenAI`, `DialectAnthropic`, `DialectGemini`, `DialectDeepSeek`, `DialectQwen`, `DialectDoubao`, `DialectMiniMax`, `DialectGLM`, `DialectKimi`, `DialectHunyuan`, `DialectStepFun`).
+`proto` is one of `PChat`, `PAnthropic`, `PGemini`, `PResponses`. `Options.UpstreamDialect` defaults to `DialectAuto` (inferred from `BaseURL` and model name, or explicit across `DialectOpenAI`, `DialectAnthropic`, `DialectGemini`, `DialectDeepSeek`, `DialectQwen`, `DialectDoubao`, `DialectMiniMax`, `DialectGLM`, `DialectKimi`, `DialectHunyuan`, `DialectStepFun`, `DialectAzure`).
+
+## Multi-Upstream Routing, TPM & Observability
+
+- `Options.Candidates` (`[]Candidate`): model glob allowlists (`*`, `prefix*`, `*suffix`), per-candidate `ModelMap` alias rewriting (`rewriteJSONModel` on passthrough without full decode), priority tiers, weighted round-robin scheduling, shun-aware candidate ordering, and automatic failover across `429`/`5xx`/transport errors.
+- `DialectAzure`: `.openai.azure.com` / `.cognitiveservices.azure.com` dialect detection, deployment-scoped URLs (`/openai/deployments/{model}/chat/completions`, `/embeddings`, `/openai/v1/responses`), `api-version` handling, and `api-key` authentication.
+- `Options.TPMWindows`: rolling 61s token-per-minute admission control with HTTP 429 `Retry-After` or candidate failover when primary budget is exhausted.
+- `Gateway.Stats()`: atomic traffic, passthrough/translate, failover, error (`4xx`/`429`/`5xx`/transport), and token counters.
 
 ## Cross-Protocol Feature Coverage
 
@@ -82,8 +89,11 @@ http.Handle("/v1/", g)
 - **Realtime WebSocket Submodule (`realtime/`)**: standalone module
   `github.com/alex179/quadwire/realtime` (isolating `github.com/coder/websocket`
   outside the zero-dep root module) providing `realtime.Proxy` with `MaxSessions`
-  HTTP 429 enforcement, usage sniffing, and bidirectional OpenAI Realtime <->
-  Gemini Live frame translation.
+  HTTP 429 enforcement, usage sniffing, Azure Realtime (`api-key` + `api-version`),
+  PCM16 24kHz <-> 16kHz resampling (`realtime/pcm.go`), and bidirectional OpenAI
+  Realtime <-> Gemini Live frame translation (session instructions/voice/modalities/tools,
+  interrupts, audio buffers, and tool calls/responses).
+- **Extended Protocol & Embedding Fields**: Chat `logprobs`/`top_logprobs`/`n`/`modalities`/`audio`/`metadata`, Gemini `executableCode`/`codeExecutionResult` preservation, Anthropic `citations` whole capture and automatic `anthropic-beta` injection (`pdfs-2024-09-25`, `prompt-caching-2024-07-31`), plus Gemini `taskType`/`title` and OpenAI token ID arrays (`InputTokens`) on embeddings.
 - **Sampling & Provider Controls**: `seed`, `presence_penalty`,
   `frequency_penalty`, `user` (Chat/Responses/Gemini), `safetySettings` /
   `cachedContent` (Gemini), `previous_response_id` / `store` (Responses).
@@ -138,7 +148,7 @@ http.Handle("/v1/", g)
 ## Run the standalone server
 
 ```
-go run ./cmd/quadwire-gw -addr 127.0.0.1:8080 -upstream https://api.openai.com -proto chat
+go run ./cmd/quadwire-gw -addr 127.0.0.1:8080 -upstream https://api.openai.com -proto chat -stats-path /debug/stats
 ```
 
 ## License
