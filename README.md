@@ -129,6 +129,12 @@ sniff, translate end-to-end, passthrough byte equality, concurrency
 primitives (queue wake order, FIFO, RPM window, stall resend, WS graceful
 close, fact rhythms), and the four Example functions. `go test ./...`.
 
+## Handover and review
+
+[REVIEW.md](REVIEW.md): the handover (lineage, verified gates, publication
+state, open items) and the review document (architecture map, API surface,
+file map, coverage residue, ordered checklist, reproduction commands).
+
 ## License
 
 MIT. See LICENSE.
