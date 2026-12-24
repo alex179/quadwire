@@ -33,11 +33,13 @@ type cwContentPart struct {
 }
 
 type cwMsg struct {
-	Role             string          `json:"role"`
-	Content          json.RawMessage `json:"content,omitempty"`
-	ReasoningContent string          `json:"reasoning_content,omitempty"`
-	ToolCalls        []cwToolCall    `json:"tool_calls,omitempty"`
-	ToolCallID       string          `json:"tool_call_id,omitempty"`
+	Role             string              `json:"role"`
+	Content          json.RawMessage     `json:"content,omitempty"`
+	ReasoningContent string              `json:"reasoning_content,omitempty"`
+	Reasoning        string              `json:"reasoning,omitempty"`
+	ReasoningDetails []cwReasoningDetail `json:"reasoning_details,omitempty"`
+	ToolCalls        []cwToolCall        `json:"tool_calls,omitempty"`
+	ToolCallID       string              `json:"tool_call_id,omitempty"`
 }
 
 type cwTool struct {
@@ -75,6 +77,31 @@ type cwReq struct {
 }
 
 // Single-pass parse structs used by parseChat to avoid intermediate json.RawMessage copies.
+type cwFilePart struct {
+	FileData string `json:"file_data,omitempty"`
+	FileID   string `json:"file_id,omitempty"`
+	Filename string `json:"filename,omitempty"`
+}
+
+type cwInputAudio struct {
+	Data   string `json:"data"`
+	Format string `json:"format,omitempty"`
+}
+
+type cwVideoURL struct {
+	URL string `json:"url"`
+	FPS *int   `json:"fps,omitempty"`
+}
+
+type cwParseContentPart struct {
+	Type       string        `json:"type"`
+	Text       string        `json:"text,omitempty"`
+	ImageURL   *cwImageURL   `json:"image_url,omitempty"`
+	File       *cwFilePart   `json:"file,omitempty"`
+	InputAudio *cwInputAudio `json:"input_audio,omitempty"`
+	VideoURL   *cwVideoURL   `json:"video_url,omitempty"`
+}
+
 type cwParsedContent struct {
 	text  string
 	parts []Part
@@ -87,7 +114,7 @@ func (c *cwParsedContent) UnmarshalJSON(data []byte) error {
 		return json.Unmarshal(data, &c.text)
 	case '[':
 		c.isArr = true
-		var cparts []cwContentPart
+		var cparts []cwParseContentPart
 		if err := json.Unmarshal(data, &cparts); err != nil {
 			return err
 		}
@@ -104,6 +131,45 @@ func (c *cwParsedContent) UnmarshalJSON(data []byte) error {
 				if p.ImageURL != nil && p.ImageURL.URL != "" {
 					c.parts = append(c.parts, Part{Kind: KImage, Image: parseImageURL(p.ImageURL.URL, p.ImageURL.Detail)})
 				}
+			case "file":
+				if p.File != nil {
+					mp := &MediaPart{MediaType: "document", MimeType: "application/pdf", FileID: p.File.FileID, Filename: p.File.Filename}
+					if mime, b64, ok := parseDataURI(p.File.FileData); ok {
+						if mime != "" {
+							mp.MimeType = mime
+						}
+						mp.Data = b64
+					} else if p.File.FileData != "" {
+						mp.URL = p.File.FileData
+					}
+					if mp.Data != "" || mp.URL != "" || mp.FileID != "" {
+						c.parts = append(c.parts, Part{Kind: KMedia, Media: mp})
+					}
+				}
+			case "input_audio":
+				if p.InputAudio != nil && p.InputAudio.Data != "" {
+					fmtName := strings.TrimSpace(p.InputAudio.Format)
+					if fmtName == "" {
+						fmtName = "wav"
+					}
+					c.parts = append(c.parts, Part{
+						Kind:  KMedia,
+						Media: &MediaPart{MediaType: "audio", MimeType: "audio/" + fmtName, Data: p.InputAudio.Data},
+					})
+				}
+			case "video_url":
+				if p.VideoURL != nil && p.VideoURL.URL != "" {
+					mp := &MediaPart{MediaType: "video", MimeType: "video/mp4", FPS: p.VideoURL.FPS}
+					if mime, b64, ok := parseDataURI(p.VideoURL.URL); ok {
+						if mime != "" {
+							mp.MimeType = mime
+						}
+						mp.Data = b64
+					} else {
+						mp.URL = p.VideoURL.URL
+					}
+					c.parts = append(c.parts, Part{Kind: KMedia, Media: mp})
+				}
 			}
 		}
 		c.text = sb.String()
@@ -111,26 +177,61 @@ func (c *cwParsedContent) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+type cwReasoningDetail struct {
+	Text string `json:"text,omitempty"`
+}
+
 type cwParseMsg struct {
-	Role             string          `json:"role"`
-	Content          cwParsedContent `json:"content,omitempty"`
-	ReasoningContent string          `json:"reasoning_content,omitempty"`
-	ToolCalls        []cwToolCall    `json:"tool_calls,omitempty"`
-	ToolCallID       string          `json:"tool_call_id,omitempty"`
+	Role             string              `json:"role"`
+	Content          cwParsedContent     `json:"content,omitempty"`
+	ReasoningContent string              `json:"reasoning_content,omitempty"`
+	Reasoning        string              `json:"reasoning,omitempty"`
+	ReasoningDetails []cwReasoningDetail `json:"reasoning_details,omitempty"`
+	ToolCalls        []cwToolCall        `json:"tool_calls,omitempty"`
+	ToolCallID       string              `json:"tool_call_id,omitempty"`
+}
+
+type cwParseTool struct {
+	Type     string `json:"type"`
+	Function *struct {
+		Name        string          `json:"name"`
+		Description string          `json:"description,omitempty"`
+		Parameters  json.RawMessage `json:"parameters,omitempty"`
+	} `json:"function,omitempty"`
+	Raw json.RawMessage `json:"-"`
+}
+
+func (t *cwParseTool) UnmarshalJSON(data []byte) error {
+	type alias cwParseTool
+	var a alias
+	if err := json.Unmarshal(data, &a); err != nil {
+		return err
+	}
+	*t = cwParseTool(a)
+	t.Raw = append([]byte(nil), data...)
+	return nil
 }
 
 type cwParseReq struct {
-	Model         string       `json:"model"`
-	Messages      []cwParseMsg `json:"messages"`
-	Tools         []cwTool     `json:"tools,omitempty"`
-	ToolChoice    any          `json:"tool_choice,omitempty"`
-	Stream        bool         `json:"stream,omitempty"`
+	Model         string        `json:"model"`
+	Messages      []cwParseMsg  `json:"messages"`
+	Tools         []cwParseTool `json:"tools,omitempty"`
+	ToolChoice    any           `json:"tool_choice,omitempty"`
+	Stream        bool          `json:"stream,omitempty"`
 	StreamOptions *struct {
 		IncludeUsage bool `json:"include_usage"`
 	} `json:"stream_options,omitempty"`
 	MaxTokens           *int            `json:"max_tokens,omitempty"`
 	MaxCompletionTokens *int            `json:"max_completion_tokens,omitempty"`
 	ReasoningEffort     string          `json:"reasoning_effort,omitempty"`
+	EnableThinking      *bool           `json:"enable_thinking,omitempty"`
+	ThinkingBudget      int             `json:"thinking_budget,omitempty"`
+	ReasoningSplit      *bool           `json:"reasoning_split,omitempty"`
+	Thinking            *struct {
+		Type string `json:"type"`
+	} `json:"thinking,omitempty"`
+	EnableSearch        *bool           `json:"enable_search,omitempty"`
+	EnableEnhancement   *bool           `json:"enable_enhancement,omitempty"`
 	Stop                json.RawMessage `json:"stop,omitempty"`
 	ResponseFormat      json.RawMessage `json:"response_format,omitempty"`
 	ServiceTier         string          `json:"service_tier,omitempty"`
@@ -145,15 +246,19 @@ type cwParseReq struct {
 }
 
 type cwDelta struct {
-	Content          *string      `json:"content,omitempty"`
-	ReasoningContent *string      `json:"reasoning_content,omitempty"`
-	ToolCalls        []cwToolCall `json:"tool_calls,omitempty"`
+	Content          *string             `json:"content,omitempty"`
+	ReasoningContent *string             `json:"reasoning_content,omitempty"`
+	Reasoning        *string             `json:"reasoning,omitempty"`
+	ReasoningDetails []cwReasoningDetail `json:"reasoning_details,omitempty"`
+	ToolCalls        []cwToolCall        `json:"tool_calls,omitempty"`
 }
 
 type cwUsage struct {
-	PromptTokens        *int `json:"prompt_tokens,omitempty"`
-	CompletionTokens    *int `json:"completion_tokens,omitempty"`
-	PromptTokensDetails *struct {
+	PromptTokens         *int `json:"prompt_tokens,omitempty"`
+	CompletionTokens     *int `json:"completion_tokens,omitempty"`
+	PromptCacheHitTokens int  `json:"prompt_cache_hit_tokens,omitempty"`
+	CachedTokens         int  `json:"cached_tokens,omitempty"`
+	PromptTokensDetails  *struct {
 		CachedTokens int `json:"cached_tokens,omitempty"`
 	} `json:"prompt_tokens_details,omitempty"`
 	CompletionTokensDetails *struct {
@@ -242,6 +347,10 @@ func parseChatUsage(u *cwUsage) Usage {
 	}
 	if u.PromptTokensDetails != nil {
 		out.CachedRead = u.PromptTokensDetails.CachedTokens
+	} else if u.PromptCacheHitTokens > 0 {
+		out.CachedRead = u.PromptCacheHitTokens
+	} else if u.CachedTokens > 0 {
+		out.CachedRead = u.CachedTokens
 	}
 	if u.CompletionTokensDetails != nil {
 		out.Reasoning = u.CompletionTokensDetails.ReasoningTokens
@@ -275,6 +384,7 @@ func parseChat(body []byte) (*Request, error) {
 	req := &Request{
 		Model:             r.Model,
 		Reasoning:         r.ReasoningEffort,
+		ThinkingBudget:    r.ThinkingBudget,
 		Stream:            r.Stream,
 		ToolChoice:        r.ToolChoice,
 		Stop:              r.Stop,
@@ -289,6 +399,20 @@ func parseChat(body []byte) (*Request, error) {
 		FrequencyPenalty:  r.FrequencyPenalty,
 		User:              r.User,
 	}
+	if r.Thinking != nil {
+		switch r.Thinking.Type {
+		case "enabled":
+			tr := true
+			req.ThinkingEnabled = &tr
+		case "disabled":
+			fa := false
+			req.ThinkingEnabled = &fa
+		}
+	} else if r.EnableThinking != nil {
+		req.ThinkingEnabled = r.EnableThinking
+	} else if r.ReasoningSplit != nil {
+		req.ThinkingEnabled = r.ReasoningSplit
+	}
 	if r.MaxCompletionTokens != nil {
 		req.MaxTokens = *r.MaxCompletionTokens
 	} else if r.MaxTokens != nil {
@@ -297,8 +421,34 @@ func parseChat(body []byte) (*Request, error) {
 	if len(r.Tools) > 0 {
 		req.Tools = make([]Tool, 0, len(r.Tools))
 		for _, t := range r.Tools {
-			req.Tools = append(req.Tools, Tool{Name: t.Function.Name, Description: t.Function.Description, Schema: t.Function.Parameters})
+			switch {
+			case (t.Type == "" || t.Type == "function") && t.Function != nil:
+				req.Tools = append(req.Tools, Tool{
+					Type:        "function",
+					Name:        t.Function.Name,
+					Description: t.Function.Description,
+					Schema:      t.Function.Parameters,
+					Vendor:      PChat,
+					Raw:         t.Raw,
+				})
+			case t.Type == "builtin_function" && t.Function != nil:
+				req.Tools = append(req.Tools, Tool{
+					Type:   normBuiltinToolType(t.Function.Name),
+					Name:   t.Function.Name,
+					Vendor: PChat,
+					Raw:    t.Raw,
+				})
+			case t.Type != "" && t.Type != "function":
+				req.Tools = append(req.Tools, Tool{
+					Type:   normBuiltinToolType(t.Type),
+					Vendor: PChat,
+					Raw:    t.Raw,
+				})
+			}
 		}
+	}
+	if (r.EnableSearch != nil && *r.EnableSearch) || (r.EnableEnhancement != nil && *r.EnableEnhancement) {
+		req.Tools = append(req.Tools, Tool{Type: "web_search", Vendor: PChat})
 	}
 	req.Messages = make([]Message, 0, len(r.Messages))
 	for _, m := range r.Messages {
@@ -311,8 +461,19 @@ func parseChat(body []byte) (*Request, error) {
 			req.Messages = append(req.Messages, Message{Role: "tool", Parts: []Part{{Kind: KToolResult, Result: ToolResult{ID: m.ToolCallID, Content: m.Content.text}}}})
 		case "assistant":
 			msg := Message{Role: "assistant"}
-			if m.ReasoningContent != "" {
-				msg.Parts = append(msg.Parts, Part{Kind: KThinking, Text: m.ReasoningContent})
+			think := m.ReasoningContent
+			if think == "" {
+				think = m.Reasoning
+			}
+			if think == "" && len(m.ReasoningDetails) > 0 {
+				var sb strings.Builder
+				for _, rd := range m.ReasoningDetails {
+					sb.WriteString(rd.Text)
+				}
+				think = sb.String()
+			}
+			if think != "" {
+				msg.Parts = append(msg.Parts, Part{Kind: KThinking, Text: think})
 			}
 			if m.Content.isArr {
 				msg.Parts = append(msg.Parts, m.Content.parts...)
@@ -355,12 +516,21 @@ func appendChatToolMsg(buf []byte, p Part, msgFirst *bool) []byte {
 }
 
 func buildChat(r *Request) ([]byte, error) {
+	return buildChatWithDialect(r, r.Dialect)
+}
+
+func buildChatWithDialect(r *Request, dialect string) ([]byte, error) {
+	resolvedDialect := ResolveDialect(dialect, "", r.Model)
+	profile := dialectProfileOf(resolvedDialect)
 	reasoning := r.Reasoning
 	if reasoning == "" && r.ThinkingLevel != "" {
 		reasoning = normThinkingLevel(r.ThinkingLevel)
 	}
 	if reasoning == "" && r.ThinkingBudget > 0 {
 		reasoning = budgetToEffort(r.ThinkingBudget)
+	}
+	if reasoning == "" && r.ThinkingEnabled != nil && *r.ThinkingEnabled {
+		reasoning = "medium"
 	}
 
 	buf := make([]byte, 0, estimateBuildBytes(r))
@@ -398,7 +568,7 @@ func buildChat(r *Request) ([]byte, error) {
 				buf = appendChatToolMsg(buf, p, &msgFirst)
 			}
 		default:
-			var hasImage, hasCalls, hasResults bool
+			var hasImage, hasMedia, hasCalls, hasResults bool
 			textParts, thinkParts := 0, 0
 			singleText, singleThink := "", ""
 			for _, p := range m.Parts {
@@ -412,6 +582,10 @@ func buildChat(r *Request) ([]byte, error) {
 					if p.Image != nil && (p.Image.Data != "" || p.Image.URL != "") {
 						hasImage = true
 					}
+				case KMedia:
+					if p.Media != nil && (p.Media.Data != "" || p.Media.URL != "" || p.Media.FileID != "") {
+						hasMedia = true
+					}
 				case KThinking:
 					if p.Text != "" {
 						thinkParts++
@@ -424,7 +598,7 @@ func buildChat(r *Request) ([]byte, error) {
 				}
 			}
 
-			if textParts > 0 || hasImage || hasCalls || thinkParts > 0 {
+			if textParts > 0 || hasImage || hasMedia || hasCalls || thinkParts > 0 {
 				if !msgFirst {
 					buf = append(buf, ',')
 				} else {
@@ -433,7 +607,7 @@ func buildChat(r *Request) ([]byte, error) {
 				buf = append(buf, `{"role":`...)
 				buf = appendJSONString(buf, m.Role)
 
-				if hasImage {
+				if hasImage || hasMedia {
 					buf = append(buf, `,"content":[`...)
 					partFirst := true
 					for _, p := range m.Parts {
@@ -464,6 +638,49 @@ func buildChat(r *Request) ([]byte, error) {
 								if p.Image.Detail != "" {
 									buf = append(buf, `,"detail":`...)
 									buf = appendJSONString(buf, p.Image.Detail)
+								}
+								buf = append(buf, "}}"...)
+							}
+						case KMedia:
+							if p.Media == nil || (p.Media.Data == "" && p.Media.URL == "" && p.Media.FileID == "") {
+								continue
+							}
+							if !partFirst {
+								buf = append(buf, ',')
+							} else {
+								partFirst = false
+							}
+							switch p.Media.MediaType {
+							case "audio":
+								fmtName := strings.TrimPrefix(strings.ToLower(p.Media.MimeType), "audio/")
+								if fmtName == "" || fmtName == strings.ToLower(p.Media.MimeType) {
+									fmtName = "wav"
+								}
+								buf = append(buf, `{"type":"input_audio","input_audio":{"data":`...)
+								buf = appendJSONString(buf, p.Media.Data)
+								buf = append(buf, `,"format":`...)
+								buf = appendJSONString(buf, fmtName)
+								buf = append(buf, "}}"...)
+							case "video":
+								vuri := appendMediaDataURI(p.Media, "video/mp4")
+								buf = append(buf, `{"type":"video_url","video_url":{"url":`...)
+								buf = appendJSONString(buf, vuri)
+								if p.Media.FPS != nil && *p.Media.FPS > 0 {
+									buf = append(buf, `,"fps":`...)
+									buf = strconv.AppendInt(buf, int64(*p.Media.FPS), 10)
+								}
+								buf = append(buf, "}}"...)
+							default: // document
+								buf = append(buf, `{"type":"file","file":{`...)
+								fFirst := true
+								if fd := appendMediaDataURI(p.Media, "application/pdf"); fd != "" {
+									buf = appendJSONStringField(buf, "file_data", fd, &fFirst)
+								}
+								if p.Media.FileID != "" {
+									buf = appendJSONStringField(buf, "file_id", p.Media.FileID, &fFirst)
+								}
+								if p.Media.Filename != "" {
+									buf = appendJSONStringField(buf, "filename", p.Media.Filename, &fFirst)
 								}
 								buf = append(buf, "}}"...)
 							}
@@ -543,26 +760,77 @@ func buildChat(r *Request) ([]byte, error) {
 	}
 	buf = append(buf, ']')
 
+	hasWebSearch := false
 	if len(r.Tools) > 0 {
+		toolsStart := len(buf)
 		buf = appendJSONFieldKey(buf, "tools", &first)
 		buf = append(buf, '[')
-		for i, t := range r.Tools {
-			if i > 0 {
-				buf = append(buf, ',')
+		emittedTools := 0
+		for _, t := range r.Tools {
+			tt := t.Type
+			if tt == "" || tt == "function" {
+				if emittedTools > 0 {
+					buf = append(buf, ',')
+				}
+				emittedTools++
+				buf = append(buf, `{"type":"function","function":{"name":`...)
+				buf = appendJSONString(buf, t.Name)
+				if t.Description != "" {
+					buf = append(buf, `,"description":`...)
+					buf = appendJSONString(buf, t.Description)
+				}
+				if sc := bytes.TrimSpace(t.Schema); len(sc) > 0 && json.Valid(sc) {
+					buf = append(buf, `,"parameters":`...)
+					buf = append(buf, sc...)
+				}
+				buf = append(buf, "}}"...)
+				continue
 			}
-			buf = append(buf, `{"type":"function","function":{"name":`...)
-			buf = appendJSONString(buf, t.Name)
-			if t.Description != "" {
-				buf = append(buf, `,"description":`...)
-				buf = appendJSONString(buf, t.Description)
+			nt := normBuiltinToolType(tt)
+			if nt == "web_search" {
+				hasWebSearch = true
+				switch profile.WebSearchMode {
+				case "glm_web_search":
+					if emittedTools > 0 {
+						buf = append(buf, ',')
+					}
+					emittedTools++
+					buf = append(buf, `{"type":"web_search","web_search":{"enable":true}}`...)
+				case "kimi_web_search":
+					if emittedTools > 0 {
+						buf = append(buf, ',')
+					}
+					emittedTools++
+					buf = append(buf, `{"type":"builtin_function","function":{"name":"$web_search"}}`...)
+				case "tool_web_search":
+					if emittedTools > 0 {
+						buf = append(buf, ',')
+					}
+					emittedTools++
+					if t.Vendor == PChat && len(t.Raw) > 0 && json.Valid(bytes.TrimSpace(t.Raw)) {
+						buf = append(buf, bytes.TrimSpace(t.Raw)...)
+					} else {
+						buf = append(buf, `{"type":"web_search"}`...)
+					}
+				}
+				continue
 			}
-			if sc := bytes.TrimSpace(t.Schema); len(sc) > 0 && json.Valid(sc) {
-				buf = append(buf, `,"parameters":`...)
-				buf = append(buf, sc...)
+			if t.Vendor == PChat && len(t.Raw) > 0 && json.Valid(bytes.TrimSpace(t.Raw)) {
+				if emittedTools > 0 {
+					buf = append(buf, ',')
+				}
+				emittedTools++
+				buf = append(buf, bytes.TrimSpace(t.Raw)...)
 			}
-			buf = append(buf, "}}"...)
 		}
-		buf = append(buf, ']')
+		if emittedTools == 0 {
+			buf = buf[:toolsStart]
+			if len(buf) == 1 {
+				first = true
+			}
+		} else {
+			buf = append(buf, ']')
+		}
 	}
 	if r.ToolChoice != nil {
 		var err error
@@ -577,10 +845,50 @@ func buildChat(r *Request) ([]byte, error) {
 		buf = append(buf, `{"include_usage":true}`...)
 	}
 	if r.MaxTokens > 0 {
-		buf = appendJSONIntValField(buf, "max_completion_tokens", r.MaxTokens, &first)
+		if profile.UseMaxTokens {
+			buf = appendJSONIntValField(buf, "max_tokens", r.MaxTokens, &first)
+		} else {
+			buf = appendJSONIntValField(buf, "max_completion_tokens", r.MaxTokens, &first)
+		}
 	}
-	if reasoning != "" {
-		buf = appendJSONStringField(buf, "reasoning_effort", reasoning, &first)
+	wantDisabled := r.ThinkingEnabled != nil && !*r.ThinkingEnabled
+	wantEnabled := (r.ThinkingEnabled != nil && *r.ThinkingEnabled) || reasoning != "" || r.ThinkingBudget > 0
+	switch profile.ThinkingMode {
+	case "thinking_obj":
+		if wantDisabled {
+			buf = appendJSONFieldKey(buf, "thinking", &first)
+			buf = append(buf, `{"type":"disabled"}`...)
+		} else if wantEnabled {
+			buf = appendJSONFieldKey(buf, "thinking", &first)
+			buf = append(buf, `{"type":"enabled"}`...)
+		}
+	case "enable_thinking":
+		if wantDisabled {
+			buf = appendJSONBoolValField(buf, "enable_thinking", false, &first)
+		} else if wantEnabled {
+			buf = appendJSONBoolValField(buf, "enable_thinking", true, &first)
+			if r.ThinkingBudget > 0 {
+				buf = appendJSONIntValField(buf, "thinking_budget", r.ThinkingBudget, &first)
+			}
+		}
+	case "reasoning_split":
+		if wantDisabled {
+			buf = appendJSONBoolValField(buf, "reasoning_split", false, &first)
+		} else if wantEnabled {
+			buf = appendJSONBoolValField(buf, "reasoning_split", true, &first)
+		}
+	default: // effort
+		if reasoning != "" && !wantDisabled {
+			buf = appendJSONStringField(buf, "reasoning_effort", reasoning, &first)
+		}
+	}
+	if hasWebSearch {
+		switch profile.WebSearchMode {
+		case "enable_search":
+			buf = appendJSONBoolValField(buf, "enable_search", true, &first)
+		case "enable_enhancement":
+			buf = appendJSONBoolValField(buf, "enable_enhancement", true, &first)
+		}
 	}
 	buf = appendJSONRawField(buf, "stop", r.Stop, &first)
 	if rf := buildChatResponseFormat(r); len(rf) > 0 {
@@ -593,7 +901,18 @@ func buildChat(r *Request) ([]byte, error) {
 		buf = appendJSONStringField(buf, "prompt_cache_key", r.CacheKey, &first)
 	}
 	var err error
-	buf, err = appendJSONFloatField(buf, "temperature", r.Temperature, &first)
+	tempPtr := r.Temperature
+	if tempPtr != nil && profile.ClampTempMax > 0 {
+		clamped := *tempPtr
+		if clamped < profile.ClampTempMin {
+			clamped = profile.ClampTempMin
+		}
+		if clamped > profile.ClampTempMax {
+			clamped = profile.ClampTempMax
+		}
+		tempPtr = &clamped
+	}
+	buf, err = appendJSONFloatField(buf, "temperature", tempPtr, &first)
 	if err != nil {
 		return nil, err
 	}
@@ -656,6 +975,14 @@ func (d *chatStreamDecoder) Feed(_ string, data []byte) ([]Delta, error) {
 		}
 		if ch.Delta.ReasoningContent != nil && *ch.Delta.ReasoningContent != "" {
 			d.ds = append(d.ds, Delta{Kind: KThinking, Text: *ch.Delta.ReasoningContent})
+		} else if ch.Delta.Reasoning != nil && *ch.Delta.Reasoning != "" {
+			d.ds = append(d.ds, Delta{Kind: KThinking, Text: *ch.Delta.Reasoning})
+		} else if len(ch.Delta.ReasoningDetails) > 0 {
+			for _, rd := range ch.Delta.ReasoningDetails {
+				if rd.Text != "" {
+					d.ds = append(d.ds, Delta{Kind: KThinking, Text: rd.Text})
+				}
+			}
 		}
 		for _, tc := range ch.Delta.ToolCalls {
 			delta := Delta{Kind: KToolCall}

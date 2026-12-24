@@ -52,7 +52,10 @@ type gDecl struct {
 }
 
 type gTool struct {
-	FunctionDeclarations []gDecl `json:"functionDeclarations,omitempty"`
+	FunctionDeclarations []gDecl         `json:"functionDeclarations,omitempty"`
+	GoogleSearch         json.RawMessage `json:"googleSearch,omitempty"`
+	CodeExecution        json.RawMessage `json:"codeExecution,omitempty"`
+	URLContext           json.RawMessage `json:"urlContext,omitempty"`
 }
 
 type gFuncCallingCfg struct {
@@ -103,8 +106,9 @@ type gUsage struct {
 }
 
 type gCandidate struct {
-	Content      gContent `json:"content"`
-	FinishReason string   `json:"finishReason,omitempty"`
+	Content           gContent        `json:"content"`
+	FinishReason      string          `json:"finishReason,omitempty"`
+	GroundingMetadata json.RawMessage `json:"groundingMetadata,omitempty"`
 }
 
 type gResp struct {
@@ -211,7 +215,16 @@ func parseGemini(body []byte) (*Request, error) {
 	}
 	for _, t := range r.Tools {
 		for _, d := range t.FunctionDeclarations {
-			req.Tools = append(req.Tools, Tool{Name: d.Name, Description: d.Description, Schema: d.Parameters})
+			req.Tools = append(req.Tools, Tool{Type: "function", Name: d.Name, Description: d.Description, Schema: d.Parameters, Vendor: PGemini})
+		}
+		if len(t.GoogleSearch) > 0 {
+			req.Tools = append(req.Tools, Tool{Type: "web_search", Vendor: PGemini, Raw: mustJSON(map[string]json.RawMessage{"googleSearch": t.GoogleSearch})})
+		}
+		if len(t.CodeExecution) > 0 {
+			req.Tools = append(req.Tools, Tool{Type: "code_interpreter", Vendor: PGemini, Raw: mustJSON(map[string]json.RawMessage{"codeExecution": t.CodeExecution})})
+		}
+		if len(t.URLContext) > 0 {
+			req.Tools = append(req.Tools, Tool{Type: "url_context", Vendor: PGemini, Raw: mustJSON(map[string]json.RawMessage{"urlContext": t.URLContext})})
 		}
 	}
 	req.Messages = make([]Message, 0, len(r.Contents))
@@ -232,17 +245,31 @@ func parseGemini(body []byte) (*Request, error) {
 			case p.FunctionResponse != nil:
 				msg.Parts = append(msg.Parts, Part{Kind: KToolResult, Result: ToolResult{ID: p.FunctionResponse.ID, Name: p.FunctionResponse.Name, Content: p.FunctionResponse.Response.text}})
 			case p.Data != nil:
-				msg.Parts = append(msg.Parts, Part{
-					Kind:   KImage,
-					Image:  &ImagePart{MimeType: p.Data.MimeType, Data: p.Data.Data},
-					Images: []string{p.Data.MimeType, p.Data.Data},
-				})
+				if p.Data.MimeType == "" || strings.HasPrefix(strings.ToLower(p.Data.MimeType), "image/") {
+					msg.Parts = append(msg.Parts, Part{
+						Kind:   KImage,
+						Image:  &ImagePart{MimeType: p.Data.MimeType, Data: p.Data.Data},
+						Images: []string{p.Data.MimeType, p.Data.Data},
+					})
+				} else {
+					msg.Parts = append(msg.Parts, Part{
+						Kind:  KMedia,
+						Media: &MediaPart{MediaType: inferMediaTypeFromMime(p.Data.MimeType), MimeType: p.Data.MimeType, Data: p.Data.Data},
+					})
+				}
 			case p.FileData != nil:
-				msg.Parts = append(msg.Parts, Part{
-					Kind:   KImage,
-					Image:  &ImagePart{URL: p.FileData.FileURI, MimeType: p.FileData.MimeType},
-					Images: []string{p.FileData.MimeType, p.FileData.FileURI},
-				})
+				if p.FileData.MimeType == "" || strings.HasPrefix(strings.ToLower(p.FileData.MimeType), "image/") {
+					msg.Parts = append(msg.Parts, Part{
+						Kind:   KImage,
+						Image:  &ImagePart{URL: p.FileData.FileURI, MimeType: p.FileData.MimeType},
+						Images: []string{p.FileData.MimeType, p.FileData.FileURI},
+					})
+				} else {
+					msg.Parts = append(msg.Parts, Part{
+						Kind:  KMedia,
+						Media: &MediaPart{MediaType: inferMediaTypeFromMime(p.FileData.MimeType), MimeType: p.FileData.MimeType, URL: p.FileData.FileURI},
+					})
+				}
 			case p.Thought != nil && *p.Thought:
 				msg.Parts = append(msg.Parts, Part{Kind: KThinking, Text: p.Text, Thought: true, Signature: p.ThoughtSignature, SignedBy: PGemini})
 			case p.Text != "":
@@ -263,6 +290,10 @@ func geminiMsgHasParts(parts []Part) bool {
 			return true
 		case KImage:
 			if p.Image != nil && (p.Image.Data != "" || p.Image.URL != "") {
+				return true
+			}
+		case KMedia:
+			if p.Media != nil && (p.Media.Data != "" || p.Media.URL != "" || p.Media.FileID != "") {
 				return true
 			}
 		}
@@ -377,6 +408,43 @@ func buildGemini(r *Request) ([]byte, error) {
 					buf = appendJSONStringField(buf, "fileUri", p.Image.URL, &fFirst)
 					buf = append(buf, "}}"...)
 				}
+			case KMedia:
+				if p.Media == nil || (p.Media.Data == "" && p.Media.URL == "" && p.Media.FileID == "") {
+					continue
+				}
+				if !pFirst {
+					buf = append(buf, ',')
+				} else {
+					pFirst = false
+				}
+				mime := p.Media.MimeType
+				if mime == "" {
+					switch p.Media.MediaType {
+					case "audio":
+						mime = "audio/wav"
+					case "video":
+						mime = "video/mp4"
+					default:
+						mime = "application/pdf"
+					}
+				}
+				if p.Media.Data != "" {
+					buf = append(buf, `{"inlineData":{"mimeType":`...)
+					buf = appendJSONString(buf, mime)
+					buf = append(buf, `,"data":`...)
+					buf = appendJSONString(buf, p.Media.Data)
+					buf = append(buf, "}}"...)
+				} else {
+					uri := p.Media.URL
+					if uri == "" {
+						uri = p.Media.FileID
+					}
+					buf = append(buf, `{"fileData":{"mimeType":`...)
+					buf = appendJSONString(buf, mime)
+					buf = append(buf, `,"fileUri":`...)
+					buf = appendJSONString(buf, uri)
+					buf = append(buf, "}}"...)
+				}
 			case KThinking:
 				if !pFirst {
 					buf = append(buf, ',')
@@ -473,25 +541,80 @@ func buildGemini(r *Request) ([]byte, error) {
 	}
 
 	if len(r.Tools) > 0 {
+		toolsStart := len(buf)
 		buf = appendJSONFieldKey(buf, "tools", &first)
-		buf = append(buf, `[{"functionDeclarations":[`...)
-		for i, t := range r.Tools {
-			if i > 0 {
-				buf = append(buf, ',')
+		buf = append(buf, '[')
+		emittedGroups := 0
+		funcCount := 0
+		for _, t := range r.Tools {
+			if t.Type == "" || t.Type == "function" {
+				if funcCount == 0 {
+					if emittedGroups > 0 {
+						buf = append(buf, ',')
+					}
+					emittedGroups++
+					buf = append(buf, `{"functionDeclarations":[`...)
+				} else {
+					buf = append(buf, ',')
+				}
+				funcCount++
+				buf = append(buf, `{"name":`...)
+				buf = appendJSONString(buf, t.Name)
+				if t.Description != "" {
+					buf = append(buf, `,"description":`...)
+					buf = appendJSONString(buf, t.Description)
+				}
+				if sc := bytes.TrimSpace(t.Schema); len(sc) > 0 && json.Valid(sc) {
+					buf = append(buf, `,"parameters":`...)
+					buf = append(buf, sc...)
+				}
+				buf = append(buf, '}')
 			}
-			buf = append(buf, `{"name":`...)
-			buf = appendJSONString(buf, t.Name)
-			if t.Description != "" {
-				buf = append(buf, `,"description":`...)
-				buf = appendJSONString(buf, t.Description)
-			}
-			if sc := bytes.TrimSpace(t.Schema); len(sc) > 0 && json.Valid(sc) {
-				buf = append(buf, `,"parameters":`...)
-				buf = append(buf, sc...)
-			}
-			buf = append(buf, '}')
 		}
-		buf = append(buf, "]}]"...)
+		if funcCount > 0 {
+			buf = append(buf, "]}"...)
+		}
+		for _, t := range r.Tools {
+			if t.Type == "" || t.Type == "function" {
+				continue
+			}
+			if t.Vendor == PGemini && len(t.Raw) > 0 && json.Valid(bytes.TrimSpace(t.Raw)) {
+				if emittedGroups > 0 {
+					buf = append(buf, ',')
+				}
+				emittedGroups++
+				buf = append(buf, bytes.TrimSpace(t.Raw)...)
+				continue
+			}
+			switch normBuiltinToolType(t.Type) {
+			case "web_search":
+				if emittedGroups > 0 {
+					buf = append(buf, ',')
+				}
+				emittedGroups++
+				buf = append(buf, `{"googleSearch":{}}`...)
+			case "code_interpreter":
+				if emittedGroups > 0 {
+					buf = append(buf, ',')
+				}
+				emittedGroups++
+				buf = append(buf, `{"codeExecution":{}}`...)
+			case "url_context":
+				if emittedGroups > 0 {
+					buf = append(buf, ',')
+				}
+				emittedGroups++
+				buf = append(buf, `{"urlContext":{}}`...)
+			}
+		}
+		if emittedGroups == 0 {
+			buf = buf[:toolsStart]
+			if len(buf) == 1 {
+				first = true
+			}
+		} else {
+			buf = append(buf, ']')
+		}
 	}
 
 	if r.ToolChoice != nil {
@@ -618,6 +741,14 @@ func (d *geminiStreamDecoder) Feed(_ string, data []byte) ([]Delta, error) {
 		}
 		if cand.FinishReason != "" {
 			d.ds = append(d.ds, Delta{Finish: normFinish(cand.FinishReason)})
+		}
+		if len(cand.GroundingMetadata) > 0 {
+			d.ds = append(d.ds, Delta{
+				Kind:       KServerBlock,
+				SignedBy:   PGemini,
+				ServerType: "grounding",
+				ServerRaw:  cand.GroundingMetadata,
+			})
 		}
 	}
 	if c.UsageMetadata != nil {

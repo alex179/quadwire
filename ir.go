@@ -20,8 +20,20 @@ const (
 	KToolCall
 	KToolResult
 	KImage
+	KMedia
 	KServerBlock
 )
+
+// MediaPart represents non-image multimodal content: document/PDF, audio, or video.
+type MediaPart struct {
+	MediaType string // "document" | "audio" | "video"
+	MimeType  string // e.g. application/pdf, audio/wav, video/mp4
+	Data      string // base64 inline data
+	URL       string // remote URL or fileUri
+	FileID    string // provider-uploaded file_id
+	Filename  string // optional title/filename
+	FPS       *int   // optional video frame rate (Doubao/Qwen)
+}
 
 // ImagePart represents an inline base64 image or remote image URL.
 type ImagePart struct {
@@ -93,9 +105,12 @@ type Part struct {
 	SignedBy     string // which API signed a thinking Part
 	Sealed       bool   // redacted_thinking / server tool: opaque, replayed as-is
 	SealedBy     string
+	ServerType   string          // builtin server tool/citation kind (e.g. "web_search", "server_tool_use")
+	ServerRaw    json.RawMessage // raw server block JSON for lossless same-vendor replay
 	Call         ToolCall
 	Result       ToolResult
 	Image        *ImagePart
+	Media        *MediaPart
 	Images       []string
 	CacheControl json.RawMessage
 }
@@ -106,18 +121,24 @@ type Message struct {
 	Parts []Part
 }
 
-// Tool is a callable declaration: name, description, raw-JSON schema.
+// Tool is a callable declaration or vendor built-in tool.
 type Tool struct {
-	Name        string
-	Description string
-	Schema      json.RawMessage
+	Type         string          // "" or "function" for custom functions; "web_search", "code_interpreter", etc.
+	Name         string
+	Description  string
+	Schema       json.RawMessage
+	Vendor       string          // source protocol (PChat, PAnthropic, PGemini, PResponses)
+	Raw          json.RawMessage // raw vendor declaration for lossless same-vendor replay
+	CacheControl json.RawMessage
 }
 
 // Request is the IR: a parsed request from any protocol.
 type Request struct {
-	Model             string
-	Reasoning         string // reasoning_effort / thinking level
-	ThinkingBudget    int
+	Model              string
+	Dialect            string // target vendor dialect (e.g. deepseek, qwen, doubao, minimax)
+	Reasoning          string // reasoning_effort / thinking level
+	ThinkingEnabled    *bool  // explicit on/off toggle (e.g. DeepSeek/Qwen/Doubao thinking)
+	ThinkingBudget     int
 	System            []Part
 	Messages          []Message
 	Tools             []Tool
@@ -159,6 +180,8 @@ type Delta struct {
 	Text           string
 	SignatureDelta string
 	SignedBy       string
+	ServerType     string
+	ServerRaw      json.RawMessage
 	ToolIndex      int
 	ToolID         string
 	ToolName       string
@@ -184,11 +207,12 @@ type Usage struct {
 
 // Resp is a whole (non-stream) reply in IR terms.
 type Resp struct {
-	Text     string
-	Thinking string
-	Calls    []ToolCall
-	Usage    Usage
-	Finish   string
+	Text         string
+	Thinking     string
+	Calls        []ToolCall
+	ServerBlocks []Part
+	Usage        Usage
+	Finish       string
 }
 
 // The four wire protocols.

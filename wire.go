@@ -41,15 +41,24 @@ func Parse(proto string, body []byte) (*Request, error) {
 
 // Build writes an IR request onto a wire protocol.
 func Build(proto string, r *Request) ([]byte, error) {
+	return BuildWithDialect(proto, r.Dialect, r)
+}
+
+// BuildWithDialect writes an IR request onto a wire protocol using an explicit
+// vendor dialect (or r.Dialect if dialect is empty).
+func BuildWithDialect(proto, dialect string, r *Request) ([]byte, error) {
+	if dialect == "" {
+		dialect = r.Dialect
+	}
 	switch proto {
 	case PChat:
-		return buildChat(r)
+		return buildChatWithDialect(r, dialect)
 	case PAnthropic:
 		return buildAnthropic(r)
 	case PGemini:
 		return buildGemini(r)
 	case PResponses:
-		return buildResponses(r)
+		return buildResponsesWithDialect(r, dialect)
 	}
 	return nil, errProto
 }
@@ -236,6 +245,16 @@ func DecodeWhole(proto string, body []byte) (*Resp, error) {
 		if ch.Message != nil {
 			resp.Text = cwContentText(ch.Message.Content)
 			resp.Thinking = ch.Message.ReasoningContent
+			if resp.Thinking == "" {
+				resp.Thinking = ch.Message.Reasoning
+			}
+			if resp.Thinking == "" && len(ch.Message.ReasoningDetails) > 0 {
+				var sb strings.Builder
+				for _, rd := range ch.Message.ReasoningDetails {
+					sb.WriteString(rd.Text)
+				}
+				resp.Thinking = sb.String()
+			}
 			for _, tc := range ch.Message.ToolCalls {
 				if tc.Function != nil {
 					resp.Calls = append(resp.Calls, ToolCall{ID: tc.ID, Name: tc.Function.Name, Arguments: tc.Function.Arguments})
@@ -245,16 +264,20 @@ func DecodeWhole(proto string, body []byte) (*Resp, error) {
 		return resp, nil
 	case PAnthropic:
 		var a struct {
-			Content    []aBlock `json:"content"`
-			Usage      aUsage   `json:"usage"`
-			StopReason string   `json:"stop_reason"`
+			Content    []json.RawMessage `json:"content"`
+			Usage      aUsage            `json:"usage"`
+			StopReason string            `json:"stop_reason"`
 		}
 		if err := json.Unmarshal(body, &a); err != nil {
 			return nil, err
 		}
 		resp := &Resp{Finish: normFinish(a.StopReason)}
 		var textBuf, thinkBuf strings.Builder
-		for _, b := range a.Content {
+		for _, rawB := range a.Content {
+			var b aBlock
+			if json.Unmarshal(rawB, &b) != nil {
+				continue
+			}
 			switch b.Type {
 			case "text":
 				textBuf.WriteString(b.Text)
@@ -262,6 +285,15 @@ func DecodeWhole(proto string, body []byte) (*Resp, error) {
 				thinkBuf.WriteString(b.Thinking)
 			case "tool_use":
 				resp.Calls = append(resp.Calls, ToolCall{ID: b.ID, Name: b.Name, Arguments: string(b.Input)})
+			case "server_tool_use", "web_search_tool_result":
+				resp.ServerBlocks = append(resp.ServerBlocks, Part{
+					Kind:       KServerBlock,
+					Sealed:     true,
+					SealedBy:   PAnthropic,
+					ServerType: b.Type,
+					ServerRaw:  rawB,
+					Text:       b.Text,
+				})
 			}
 		}
 		resp.Text = textBuf.String()
@@ -285,6 +317,15 @@ func DecodeWhole(proto string, body []byte) (*Resp, error) {
 		for _, cand := range g.Candidates {
 			if cand.FinishReason != "" {
 				resp.Finish = normFinish(cand.FinishReason)
+			}
+			if len(cand.GroundingMetadata) > 0 {
+				resp.ServerBlocks = append(resp.ServerBlocks, Part{
+					Kind:       KServerBlock,
+					Sealed:     true,
+					SealedBy:   PGemini,
+					ServerType: "grounding",
+					ServerRaw:  cand.GroundingMetadata,
+				})
 			}
 			for _, p := range cand.Content.Parts {
 				switch {
@@ -341,23 +382,30 @@ func EncodeWhole(proto string, resp *Resp) ([]byte, error) {
 		}
 		return json.Marshal(ch)
 	case PAnthropic:
-		blocks := make([]aBlock, 0, 2+len(resp.Calls))
+		blocks := make([]any, 0, 2+len(resp.Calls)+len(resp.ServerBlocks))
 		if resp.Thinking != "" {
 			blocks = append(blocks, aBlock{Type: "thinking", Thinking: resp.Thinking})
 		}
 		if resp.Text != "" {
 			blocks = append(blocks, aBlock{Type: "text", Text: resp.Text})
 		}
+		for _, sb := range resp.ServerBlocks {
+			if sb.SealedBy == PAnthropic && len(sb.ServerRaw) > 0 && json.Valid(bytes.TrimSpace(sb.ServerRaw)) {
+				blocks = append(blocks, json.RawMessage(bytes.TrimSpace(sb.ServerRaw)))
+			} else if sb.Text != "" {
+				blocks = append(blocks, aBlock{Type: "text", Text: sb.Text})
+			}
+		}
 		for _, c := range resp.Calls {
 			blocks = append(blocks, aBlock{Type: "tool_use", ID: c.ID, Name: c.Name, Input: validJSONObject(c.Arguments)})
 		}
 		out := struct {
-			ID         string   `json:"id"`
-			Type       string   `json:"type"`
-			Role       string   `json:"role"`
-			Content    []aBlock `json:"content"`
-			StopReason string   `json:"stop_reason"`
-			Usage      aUsage   `json:"usage"`
+			ID         string `json:"id"`
+			Type       string `json:"type"`
+			Role       string `json:"role"`
+			Content    []any  `json:"content"`
+			StopReason string `json:"stop_reason"`
+			Usage      aUsage `json:"usage"`
 		}{
 			ID:         "msg_1",
 			Type:       "message",
@@ -1386,6 +1434,47 @@ func validJSONObject(s string) json.RawMessage {
 	return json.RawMessage("{}")
 }
 
+func parseDataURI(u string) (mime, data string, ok bool) {
+	if !strings.HasPrefix(u, "data:") {
+		return "", "", false
+	}
+	comma := strings.IndexByte(u, ',')
+	if comma <= 5 {
+		return "", "", false
+	}
+	meta := u[5:comma]
+	if !strings.HasSuffix(meta, ";base64") {
+		return "", "", false
+	}
+	return strings.TrimSuffix(meta, ";base64"), u[comma+1:], true
+}
+
+func inferMediaTypeFromMime(mime string) string {
+	low := strings.ToLower(mime)
+	switch {
+	case strings.HasPrefix(low, "audio/"):
+		return "audio"
+	case strings.HasPrefix(low, "video/"):
+		return "video"
+	default:
+		return "document"
+	}
+}
+
+func appendMediaDataURI(m *MediaPart, defaultMime string) string {
+	if m == nil {
+		return ""
+	}
+	if m.Data != "" {
+		mime := m.MimeType
+		if mime == "" {
+			mime = defaultMime
+		}
+		return "data:" + mime + ";base64," + m.Data
+	}
+	return m.URL
+}
+
 func firstNonSpace(b []byte) byte {
 	for _, c := range b {
 		if !isJSONSpace(c) {
@@ -1415,9 +1504,38 @@ func estimateBuildBytes(r *Request) int {
 			if p.Image != nil {
 				total += len(p.Image.URL) + len(p.Image.Data) + len(p.Image.MimeType) + 64
 			}
+			if p.Media != nil {
+				total += len(p.Media.Data) + len(p.Media.URL) + len(p.Media.FileID) + len(p.Media.Filename) + len(p.Media.MimeType) + 96
+			}
+			total += len(p.ServerRaw)
 		}
 	}
+	for _, t := range r.Tools {
+		total += len(t.Raw) + len(t.CacheControl)
+	}
 	return total + total>>3 + total>>4 + 256
+}
+
+func normBuiltinToolType(raw string) string {
+	switch {
+	case raw == "web_search" || raw == "web_search_preview" || raw == "$web_search" ||
+		strings.HasPrefix(raw, "web_search_") || raw == "googleSearch" || raw == "google_search":
+		return "web_search"
+	case raw == "code_interpreter" || raw == "codeExecution" || raw == "code_execution":
+		return "code_interpreter"
+	case raw == "urlContext" || raw == "url_context":
+		return "url_context"
+	case raw == "file_search" || raw == "mcp":
+		return raw
+	case strings.HasPrefix(raw, "bash"):
+		return "bash"
+	case strings.HasPrefix(raw, "text_editor") || strings.HasPrefix(raw, "str_replace"):
+		return "text_editor"
+	case strings.HasPrefix(raw, "computer"):
+		return "computer"
+	default:
+		return raw
+	}
 }
 
 func appendJSONFieldKey(b []byte, key string, first *bool) []byte {

@@ -1,5 +1,34 @@
 # Changelog
 
+## v0.3.0: 2026-12-24
+
+- **Multi-Vendor Dialects (`dialect.go`)**: added `DialectAuto` plus 11 explicit
+  dialects (`OpenAI`, `Anthropic`, `Gemini`, `DeepSeek`, `Qwen`, `Doubao`,
+  `MiniMax`, `GLM`, `Kimi`, `Hunyuan`, `StepFun`), `InferDialect`,
+  `ResolveDialect`, `BuildWithDialect`, and version-aware upstream path joining
+  (`/v1`, `/api/v3`, `/compatible-mode/v1`, `/api/paas/v4`, `/v1beta`).
+- **Vendor-Specific Reasoning & Tool Controls**: wired `thinking` objects
+  (DeepSeek/Doubao/GLM), `enable_thinking` / `thinking_budget` / `enable_search`
+  (Qwen), `$web_search` (Kimi), `(0.01..1.0]` temperature clamp and
+  `reasoning_split` / `reasoning_details` (MiniMax), and cache hit extraction
+  (`prompt_cache_hit_tokens` / `cached_tokens`).
+- **Non-Image Multimodal (`KMedia`)**: added `MediaPart` (`document`, `audio`,
+  `video`, `file` with PDF/audio/video/URL/FileID/FPS support) across OpenAI
+  Chat, Anthropic Messages (explicit error on audio/video), OpenAI Responses,
+  and Gemini.
+- **Built-In Server Tools & Grounding**: added `Tool.{Type,Vendor,Raw}`,
+  cross-vendor mapping for `web_search`, `code_interpreter`, `file_search`, and
+  `url_context`, plus `Resp.ServerBlocks` and `Delta.{ServerType,ServerRaw}` for
+  server tool execution and Gemini `groundingMetadata`.
+- **Embeddings & Non-Chat HTTP Passthrough (`embed.go`, `api.go`, `forward.go`)**:
+  added bidirectional OpenAI <-> Gemini embeddings translation and unbuffered
+  streaming passthrough for multipart uploads and binary endpoints.
+- **Standalone WebSocket Realtime Submodule (`realtime/`)**: added
+  `github.com/alex179/quadwire/realtime` (using `github.com/coder/websocket`
+  while keeping root `go.mod` strictly stdlib-only) with `MaxSessions` guards,
+  same-protocol usage sniffing, and bidirectional OpenAI Realtime <-> Gemini
+  Live translation.
+
 ## v0.2.3: 2026-12-24
 
 - **Fix `stallGuard` premature stream cancellation**: stopped calling

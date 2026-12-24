@@ -53,14 +53,37 @@ http.Handle("/v1/", g)
 | `DecodeWhole(proto, body)` | Non-stream wire reply -> `*Resp` |
 | `EncodeWhole(proto, resp)` | `*Resp` -> non-stream wire reply |
 | `Sniff(proto, bytes)` | Zero-buffer line-level `*Usage` extraction |
+| `BuildWithDialect(proto, dialect, req)` | IR -> vendor-tailored wire request |
+| `ParseEmbed(proto, body)` / `BuildEmbed(proto, req)` | Bidirectional OpenAI <-> Gemini embeddings IR |
 
-`proto` is one of `PChat`, `PAnthropic`, `PGemini`, `PResponses`.
+`proto` is one of `PChat`, `PAnthropic`, `PGemini`, `PResponses`. `Options.UpstreamDialect` defaults to `DialectAuto` (inferred from `BaseURL` and model name, or explicit across `DialectOpenAI`, `DialectAnthropic`, `DialectGemini`, `DialectDeepSeek`, `DialectQwen`, `DialectDoubao`, `DialectMiniMax`, `DialectGLM`, `DialectKimi`, `DialectHunyuan`, `DialectStepFun`).
 
 ## Cross-Protocol Feature Coverage
 
 - **Messages & Multimodal**: system/developer prompts, user/assistant/tool turns,
-  inline base64 and remote URL images (`ImagePart`), parallel tool calls, and
+  inline base64 and remote URL images (`ImagePart`), non-image media (`KMedia`
+  / `MediaPart` for PDF documents, audio, video, and files with explicit
+  Anthropic rejection on unsupported audio/video), parallel tool calls, and
   tool results (`IsError` and `CacheControl` on Anthropic).
+- **Multi-Vendor Dialects & Versioned Endpoints**: auto or explicit `UpstreamDialect`
+  tailoring for DeepSeek (`thinking`, `prompt_cache_hit_tokens`), Qwen/DashScope
+  (`enable_thinking`, `thinking_budget`, `enable_search`), Doubao/Volcengine Ark
+  (`/api/v3`, `thinking`), MiniMax (`(0.01..1.0]` temperature clamp,
+  `reasoning_split`, `reasoning_details`), GLM (`/api/paas/v4`, `thinking`),
+  Kimi (`$web_search`), Hunyuan, and StepFun.
+- **Built-In Server Tools & Grounding**: native pass-through (`Tool.Raw`) and
+  cross-vendor mapping for `web_search`, `code_interpreter`, `file_search`, and
+  `url_context`, plus `Resp.ServerBlocks` and `Delta.{ServerType,ServerRaw}` for
+  server tool calls, search results, and Gemini `groundingMetadata`.
+- **Embeddings & Non-Chat Passthrough**: `/v1/embeddings` <-> Gemini
+  `:embedContent`/`:batchEmbedContents` translation, plus zero-buffer streaming
+  passthrough for multipart uploads (`files`, `audio/transcriptions`, `images`),
+  `GET`/`DELETE`, and binary payloads.
+- **Realtime WebSocket Submodule (`realtime/`)**: standalone module
+  `github.com/alex179/quadwire/realtime` (isolating `github.com/coder/websocket`
+  outside the zero-dep root module) providing `realtime.Proxy` with `MaxSessions`
+  HTTP 429 enforcement, usage sniffing, and bidirectional OpenAI Realtime <->
+  Gemini Live frame translation.
 - **Sampling & Provider Controls**: `seed`, `presence_penalty`,
   `frequency_penalty`, `user` (Chat/Responses/Gemini), `safetySettings` /
   `cachedContent` (Gemini), `previous_response_id` / `store` (Responses).

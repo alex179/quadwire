@@ -68,6 +68,10 @@ type Options struct {
 	ShunTick time.Duration
 	// UpstreamProto is what the default candidate speaks. Empty means PChat.
 	UpstreamProto string
+	// UpstreamDialect selects a vendor dialect (openai, anthropic, gemini,
+	// deepseek, qwen, doubao, minimax, glm, kimi, hunyuan, stepfun).
+	// Empty auto-detects from BaseURL and Model.
+	UpstreamDialect string
 	// MaxBodyBytes caps incoming request body size. Zero or negative means 32 MiB.
 	MaxBodyBytes int64
 	// UpstreamAPIKey is an optional API key injected onto upstream requests.
@@ -94,7 +98,8 @@ type Gateway struct {
 	facts          FactSink
 	base           string
 	chain          roundTripper
-	upstreamProto  string
+	upstreamProto   string
+	upstreamDialect string
 	provider       string
 	upstreamAPIKey string
 	maxBodyBytes   int64
@@ -154,7 +159,8 @@ func NewGateway(o Options) *Gateway {
 		ownTransport:   ownTR,
 		facts:          o.FactSink,
 		base:           o.BaseURL,
-		upstreamProto:  o.UpstreamProto,
+		upstreamProto:   o.UpstreamProto,
+		upstreamDialect: o.UpstreamDialect,
 		provider:       provider,
 		upstreamAPIKey: o.UpstreamAPIKey,
 		maxBodyBytes:   maxBody,
@@ -180,11 +186,17 @@ func NewGateway(o Options) *Gateway {
 
 func (g *Gateway) buildHandler() http.Handler {
 	return g.handler(func(w http.ResponseWriter, r *http.Request) {
+		if r.Body != nil {
+			defer r.Body.Close()
+		}
+		if !isChatOrEmbedJSONRequest(r) {
+			g.serveHTTPPassthrough(w, r)
+			return
+		}
 		maxBytes := g.maxBodyBytes
 		if maxBytes <= 0 {
 			maxBytes = defaultMaxBodyBytes
 		}
-		defer r.Body.Close()
 		r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
 		var body []byte
 		var err error
@@ -203,6 +215,10 @@ func (g *Gateway) buildHandler() http.Handler {
 				return
 			}
 			writeProtoError(w, proto, http.StatusBadRequest, "invalid_request_error", "failed to read request body")
+			return
+		}
+		if isEmbedPath(r.URL.Path) {
+			g.serveEmbed(w, r, body)
 			return
 		}
 		g.serve(w, r, body)

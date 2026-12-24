@@ -3,6 +3,7 @@ package quadwire
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"strconv"
 	"strings"
 )
@@ -14,11 +15,13 @@ type aImageSource struct {
 	MediaType string `json:"media_type,omitempty"`
 	Data      string `json:"data,omitempty"`
 	URL       string `json:"url,omitempty"`
+	FileID    string `json:"file_id,omitempty"`
 }
 
 type aBlock struct {
 	Type         string          `json:"type"`
 	Text         string          `json:"text,omitempty"`
+	Title        string          `json:"title,omitempty"`
 	Thinking     string          `json:"thinking,omitempty"`
 	Signature    string          `json:"signature,omitempty"`
 	Data         string          `json:"data,omitempty"`
@@ -101,6 +104,7 @@ func (c *aParseToolContent) UnmarshalJSON(data []byte) error {
 type aParseBlock struct {
 	Type         string            `json:"type"`
 	Text         string            `json:"text,omitempty"`
+	Title        string            `json:"title,omitempty"`
 	Thinking     string            `json:"thinking,omitempty"`
 	Signature    string            `json:"signature,omitempty"`
 	Data         string            `json:"data,omitempty"`
@@ -112,6 +116,31 @@ type aParseBlock struct {
 	IsError      bool              `json:"is_error,omitempty"`
 	Source       *aImageSource     `json:"source,omitempty"`
 	CacheControl json.RawMessage   `json:"cache_control,omitempty"`
+}
+
+type aParseTool struct {
+	Type         string          `json:"type,omitempty"`
+	Name         string          `json:"name"`
+	Description  string          `json:"description,omitempty"`
+	InputSchema  json.RawMessage `json:"input_schema,omitempty"`
+	CacheControl json.RawMessage `json:"cache_control,omitempty"`
+	Raw          json.RawMessage `json:"-"`
+}
+
+func (t *aParseTool) UnmarshalJSON(data []byte) error {
+	type alias aParseTool
+	var a alias
+	if err := json.Unmarshal(data, &a); err != nil {
+		return err
+	}
+	*t = aParseTool(a)
+	t.Raw = append([]byte(nil), data...)
+	return nil
+}
+
+type aThinkingOpt struct {
+	Type         string `json:"type"`
+	BudgetTokens int    `json:"budget_tokens,omitempty"`
 }
 
 type aParseContent struct {
@@ -140,9 +169,9 @@ type aParseReq struct {
 	Model         string          `json:"model"`
 	System        aParseContent   `json:"system,omitempty"`
 	Messages      []aParseMsg     `json:"messages"`
-	Tools         []aTool         `json:"tools,omitempty"`
+	Tools         []aParseTool    `json:"tools,omitempty"`
 	ToolChoice    any             `json:"tool_choice,omitempty"`
-	Thinking      *aThinking      `json:"thinking,omitempty"`
+	Thinking      *aThinkingOpt   `json:"thinking,omitempty"`
 	MaxTokens     int             `json:"max_tokens"`
 	StopSequences json.RawMessage `json:"stop_sequences,omitempty"`
 	Temperature   *float64        `json:"temperature,omitempty"`
@@ -234,6 +263,14 @@ func parseAnthropic(body []byte) (*Request, error) {
 	}
 	if r.Thinking != nil {
 		req.ThinkingBudget = r.Thinking.BudgetTokens
+		switch r.Thinking.Type {
+		case "enabled":
+			tr := true
+			req.ThinkingEnabled = &tr
+		case "disabled":
+			fa := false
+			req.ThinkingEnabled = &fa
+		}
 	}
 	if r.System.isArr {
 		for _, b := range r.System.blocks {
@@ -247,7 +284,25 @@ func parseAnthropic(body []byte) (*Request, error) {
 	if len(r.Tools) > 0 {
 		req.Tools = make([]Tool, 0, len(r.Tools))
 		for _, t := range r.Tools {
-			req.Tools = append(req.Tools, Tool{Name: t.Name, Description: t.Description, Schema: t.InputSchema})
+			if t.Type != "" && t.Type != "custom" {
+				req.Tools = append(req.Tools, Tool{
+					Type:         normBuiltinToolType(t.Type),
+					Name:         t.Name,
+					Vendor:       PAnthropic,
+					Raw:          t.Raw,
+					CacheControl: t.CacheControl,
+				})
+			} else {
+				req.Tools = append(req.Tools, Tool{
+					Type:         "function",
+					Name:         t.Name,
+					Description:  t.Description,
+					Schema:       t.InputSchema,
+					Vendor:       PAnthropic,
+					Raw:          t.Raw,
+					CacheControl: t.CacheControl,
+				})
+			}
 		}
 	}
 	req.Messages = make([]Message, 0, len(r.Messages))
@@ -267,6 +322,25 @@ func parseAnthropic(body []byte) (*Request, error) {
 				if img := parseAnthropicImageSource(b.Source); img != nil {
 					msg.Parts = append(msg.Parts, Part{Kind: KImage, Image: img, CacheControl: b.CacheControl})
 				}
+			case "document":
+				if b.Source != nil && (b.Source.Data != "" || b.Source.URL != "" || b.Source.FileID != "") {
+					mime := b.Source.MediaType
+					if mime == "" {
+						mime = "application/pdf"
+					}
+					msg.Parts = append(msg.Parts, Part{
+						Kind: KMedia,
+						Media: &MediaPart{
+							MediaType: "document",
+							MimeType:  mime,
+							Data:      b.Source.Data,
+							URL:       b.Source.URL,
+							FileID:    b.Source.FileID,
+							Filename:  b.Title,
+						},
+						CacheControl: b.CacheControl,
+					})
+				}
 			case "thinking":
 				msg.Parts = append(msg.Parts, Part{Kind: KThinking, Text: b.Thinking, Signature: b.Signature, SignedBy: PAnthropic})
 			case "redacted_thinking":
@@ -275,6 +349,9 @@ func parseAnthropic(body []byte) (*Request, error) {
 					data = b.Thinking
 				}
 				msg.Parts = append(msg.Parts, Part{Kind: KServerBlock, Sealed: true, SealedBy: PAnthropic, Text: data})
+			case "server_tool_use", "web_search_tool_result":
+				raw, _ := json.Marshal(b)
+				msg.Parts = append(msg.Parts, Part{Kind: KServerBlock, Sealed: true, SealedBy: PAnthropic, ServerType: b.Type, ServerRaw: raw, Text: b.Text})
 			case "tool_use":
 				msg.Parts = append(msg.Parts, Part{Kind: KToolCall, Call: ToolCall{ID: b.ID, Name: b.Name, Arguments: string(b.Input)}})
 			case "tool_result":
@@ -303,6 +380,13 @@ func anthropicMsgHasBlocks(parts []Part) bool {
 		case KImage:
 			if p.Image != nil && (p.Image.Data != "" || p.Image.URL != "") {
 				return true
+			}
+		case KMedia:
+			if p.Media != nil {
+				if p.Media.MediaType == "audio" || p.Media.MediaType == "video" ||
+					p.Media.Data != "" || p.Media.URL != "" || p.Media.FileID != "" {
+					return true
+				}
 			}
 		case KToolResult, KThinking, KToolCall:
 			return true
@@ -334,12 +418,19 @@ func appendAnthropicTextBlock(buf []byte, text string, cacheControl json.RawMess
 }
 
 func buildAnthropic(r *Request) ([]byte, error) {
-	budget := r.ThinkingBudget
-	if budget <= 0 {
-		budget = effortToBudget(r.Reasoning)
-	}
-	if budget <= 0 {
-		budget = effortToBudget(r.ThinkingLevel)
+	wantDisabled := r.ThinkingEnabled != nil && !*r.ThinkingEnabled
+	budget := 0
+	if !wantDisabled {
+		budget = r.ThinkingBudget
+		if budget <= 0 {
+			budget = effortToBudget(r.Reasoning)
+		}
+		if budget <= 0 {
+			budget = effortToBudget(r.ThinkingLevel)
+		}
+		if budget <= 0 && r.ThinkingEnabled != nil && *r.ThinkingEnabled {
+			budget = 2048
+		}
 	}
 	maxTokens := r.MaxTokens
 	if maxTokens <= 0 {
@@ -471,6 +562,51 @@ func buildAnthropic(r *Request) ([]byte, error) {
 					buf = append(buf, cc...)
 				}
 				buf = append(buf, '}')
+			case KMedia:
+				if p.Media == nil {
+					continue
+				}
+				if p.Media.MediaType == "audio" || p.Media.MediaType == "video" {
+					return nil, fmt.Errorf("quadwire: anthropic protocol does not support %s media", p.Media.MediaType)
+				}
+				if p.Media.Data == "" && p.Media.URL == "" && p.Media.FileID == "" {
+					continue
+				}
+				if !blockFirst {
+					buf = append(buf, ',')
+				} else {
+					blockFirst = false
+				}
+				mime := p.Media.MimeType
+				if mime == "" {
+					mime = "application/pdf"
+				}
+				buf = append(buf, `{"type":"document","source":{"type":`...)
+				switch {
+				case p.Media.Data != "":
+					buf = append(buf, `"base64","media_type":`...)
+					buf = appendJSONString(buf, mime)
+					buf = append(buf, `,"data":`...)
+					buf = appendJSONString(buf, p.Media.Data)
+					buf = append(buf, '}')
+				case p.Media.FileID != "":
+					buf = append(buf, `"file","file_id":`...)
+					buf = appendJSONString(buf, p.Media.FileID)
+					buf = append(buf, '}')
+				default:
+					buf = append(buf, `"url","url":`...)
+					buf = appendJSONString(buf, p.Media.URL)
+					buf = append(buf, '}')
+				}
+				if p.Media.Filename != "" {
+					buf = append(buf, `,"title":`...)
+					buf = appendJSONString(buf, p.Media.Filename)
+				}
+				if cc := bytes.TrimSpace(p.CacheControl); len(cc) > 0 && json.Valid(cc) {
+					buf = append(buf, `,"cache_control":`...)
+					buf = append(buf, cc...)
+				}
+				buf = append(buf, '}')
 			case KToolResult:
 				if !blockFirst {
 					buf = append(buf, ',')
@@ -516,6 +652,15 @@ func buildAnthropic(r *Request) ([]byte, error) {
 				if p.SealedBy != "" && p.SealedBy != PAnthropic {
 					continue
 				}
+				if p.ServerType != "" && len(p.ServerRaw) > 0 && json.Valid(bytes.TrimSpace(p.ServerRaw)) {
+					if !blockFirst {
+						buf = append(buf, ',')
+					} else {
+						blockFirst = false
+					}
+					buf = append(buf, bytes.TrimSpace(p.ServerRaw)...)
+					continue
+				}
 				if !blockFirst {
 					buf = append(buf, ',')
 				} else {
@@ -554,25 +699,58 @@ func buildAnthropic(r *Request) ([]byte, error) {
 	buf = append(buf, ']')
 
 	if len(r.Tools) > 0 {
+		toolsStart := len(buf)
 		buf = appendJSONFieldKey(buf, "tools", &first)
 		buf = append(buf, '[')
-		for i, t := range r.Tools {
-			if i > 0 {
-				buf = append(buf, ',')
+		emittedTools := 0
+		for _, t := range r.Tools {
+			tt := t.Type
+			if tt == "" || tt == "function" || tt == "custom" {
+				if emittedTools > 0 {
+					buf = append(buf, ',')
+				}
+				emittedTools++
+				buf = append(buf, `{"name":`...)
+				buf = appendJSONString(buf, t.Name)
+				if t.Description != "" {
+					buf = append(buf, `,"description":`...)
+					buf = appendJSONString(buf, t.Description)
+				}
+				if sc := bytes.TrimSpace(t.Schema); len(sc) > 0 && json.Valid(sc) {
+					buf = append(buf, `,"input_schema":`...)
+					buf = append(buf, sc...)
+				}
+				if cc := bytes.TrimSpace(t.CacheControl); len(cc) > 0 && json.Valid(cc) {
+					buf = append(buf, `,"cache_control":`...)
+					buf = append(buf, cc...)
+				}
+				buf = append(buf, '}')
+				continue
 			}
-			buf = append(buf, `{"name":`...)
-			buf = appendJSONString(buf, t.Name)
-			if t.Description != "" {
-				buf = append(buf, `,"description":`...)
-				buf = appendJSONString(buf, t.Description)
+			if t.Vendor == PAnthropic && len(t.Raw) > 0 && json.Valid(bytes.TrimSpace(t.Raw)) {
+				if emittedTools > 0 {
+					buf = append(buf, ',')
+				}
+				emittedTools++
+				buf = append(buf, bytes.TrimSpace(t.Raw)...)
+				continue
 			}
-			if sc := bytes.TrimSpace(t.Schema); len(sc) > 0 && json.Valid(sc) {
-				buf = append(buf, `,"input_schema":`...)
-				buf = append(buf, sc...)
+			if normBuiltinToolType(tt) == "web_search" {
+				if emittedTools > 0 {
+					buf = append(buf, ',')
+				}
+				emittedTools++
+				buf = append(buf, `{"type":"web_search_20250305","name":"web_search"}`...)
 			}
-			buf = append(buf, '}')
 		}
-		buf = append(buf, ']')
+		if emittedTools == 0 {
+			buf = buf[:toolsStart]
+			if len(buf) == 1 {
+				first = true
+			}
+		} else {
+			buf = append(buf, ']')
+		}
 	}
 	if r.ToolChoice != nil {
 		var err error
@@ -581,7 +759,10 @@ func buildAnthropic(r *Request) ([]byte, error) {
 			return nil, err
 		}
 	}
-	if budget > 0 {
+	if wantDisabled {
+		buf = appendJSONFieldKey(buf, "thinking", &first)
+		buf = append(buf, `{"type":"disabled"}`...)
+	} else if budget > 0 {
 		buf = appendJSONFieldKey(buf, "thinking", &first)
 		buf = append(buf, `{"type":"enabled","budget_tokens":`...)
 		buf = strconv.AppendInt(buf, int64(budget), 10)
@@ -648,9 +829,19 @@ func (d *anthropicStreamDecoder) Feed(event string, data []byte) ([]Delta, error
 			d.startUsage = &u
 		}
 	case "content_block_start":
-		if ev.ContentBlock != nil && ev.ContentBlock.Type == "tool_use" {
-			d.toolAt[ev.Index] = ToolCall{ID: ev.ContentBlock.ID, Name: ev.ContentBlock.Name}
-			d.toolEmitted[ev.Index] = false
+		if ev.ContentBlock != nil {
+			switch ev.ContentBlock.Type {
+			case "tool_use":
+				d.toolAt[ev.Index] = ToolCall{ID: ev.ContentBlock.ID, Name: ev.ContentBlock.Name}
+				d.toolEmitted[ev.Index] = false
+			case "server_tool_use", "web_search_tool_result":
+				d.ds = append(d.ds, Delta{
+					Kind:       KServerBlock,
+					SignedBy:   PAnthropic,
+					ServerType: ev.ContentBlock.Type,
+					ServerRaw:  append([]byte(nil), data...),
+				})
+			}
 		}
 	case "content_block_delta":
 		if ev.Delta != nil {

@@ -22,10 +22,35 @@ type rSummaryPart struct {
 }
 
 type rContentPart struct {
-	Type     string          `json:"type"`
-	Text     string          `json:"text,omitempty"`
-	ImageURL json.RawMessage `json:"image_url,omitempty"`
-	Detail   string          `json:"detail,omitempty"`
+	Type       string          `json:"type"`
+	Text       string          `json:"text,omitempty"`
+	ImageURL   json.RawMessage `json:"image_url,omitempty"`
+	Detail     string          `json:"detail,omitempty"`
+	FileData   string          `json:"file_data,omitempty"`
+	FileURL    string          `json:"file_url,omitempty"`
+	FileID     string          `json:"file_id,omitempty"`
+	Filename   string          `json:"filename,omitempty"`
+	InputAudio *cwInputAudio   `json:"input_audio,omitempty"`
+	VideoURL   json.RawMessage `json:"video_url,omitempty"`
+}
+
+type rParseTool struct {
+	Type        string          `json:"type"`
+	Name        string          `json:"name,omitempty"`
+	Description string          `json:"description,omitempty"`
+	Parameters  json.RawMessage `json:"parameters,omitempty"`
+	Raw         json.RawMessage `json:"-"`
+}
+
+func (t *rParseTool) UnmarshalJSON(data []byte) error {
+	type alias rParseTool
+	var a alias
+	if err := json.Unmarshal(data, &a); err != nil {
+		return err
+	}
+	*t = rParseTool(a)
+	t.Raw = append([]byte(nil), data...)
+	return nil
 }
 
 type rItem struct {
@@ -106,6 +131,44 @@ func (c *rParseContent) UnmarshalJSON(data []byte) error {
 				if imgURL != "" {
 					c.parts = append(c.parts, Part{Kind: KImage, Image: parseImageURL(imgURL, p.Detail)})
 				}
+			case "input_file":
+				mp := &MediaPart{MediaType: "document", MimeType: "application/pdf", FileID: p.FileID, Filename: p.Filename}
+				if mime, b64, ok := parseDataURI(p.FileData); ok {
+					if mime != "" {
+						mp.MimeType = mime
+					}
+					mp.Data = b64
+				} else if p.FileURL != "" {
+					mp.URL = p.FileURL
+				}
+				if mp.Data != "" || mp.URL != "" || mp.FileID != "" {
+					c.parts = append(c.parts, Part{Kind: KMedia, Media: mp})
+				}
+			case "input_audio":
+				if p.InputAudio != nil && p.InputAudio.Data != "" {
+					fmtName := strings.TrimSpace(p.InputAudio.Format)
+					if fmtName == "" {
+						fmtName = "wav"
+					}
+					c.parts = append(c.parts, Part{Kind: KMedia, Media: &MediaPart{MediaType: "audio", MimeType: "audio/" + fmtName, Data: p.InputAudio.Data}})
+				}
+			case "video_url", "input_video":
+				var vu cwVideoURL
+				if json.Unmarshal(p.VideoURL, &vu) != nil {
+					_ = json.Unmarshal(p.VideoURL, &vu.URL)
+				}
+				if vu.URL != "" {
+					mp := &MediaPart{MediaType: "video", MimeType: "video/mp4", FPS: vu.FPS}
+					if mime, b64, ok := parseDataURI(vu.URL); ok {
+						if mime != "" {
+							mp.MimeType = mime
+						}
+						mp.Data = b64
+					} else {
+						mp.URL = vu.URL
+					}
+					c.parts = append(c.parts, Part{Kind: KMedia, Media: mp})
+				}
 			}
 		}
 		c.text = sb.String()
@@ -154,8 +217,8 @@ type rParseReq struct {
 		Format    json.RawMessage `json:"format,omitempty"`
 		Verbosity string          `json:"verbosity,omitempty"`
 	} `json:"text,omitempty"`
-	Input              rParseInput `json:"input"`
-	Tools              []rTool     `json:"tools,omitempty"`
+	Input              rParseInput  `json:"input"`
+	Tools              []rParseTool `json:"tools,omitempty"`
 	ToolChoice         any         `json:"tool_choice,omitempty"`
 	MaxOutputTokens    *int        `json:"max_output_tokens,omitempty"`
 	PreviousResponseID string      `json:"previous_response_id,omitempty"`
@@ -286,7 +349,9 @@ func parseResponses(body []byte) (*Request, error) {
 		req.Tools = make([]Tool, 0, len(r.Tools))
 		for _, t := range r.Tools {
 			if t.Type == "function" {
-				req.Tools = append(req.Tools, Tool{Name: t.Name, Description: t.Description, Schema: t.Parameters})
+				req.Tools = append(req.Tools, Tool{Type: "function", Name: t.Name, Description: t.Description, Schema: t.Parameters, Vendor: PResponses, Raw: t.Raw})
+			} else if t.Type != "" {
+				req.Tools = append(req.Tools, Tool{Type: normBuiltinToolType(t.Type), Name: t.Name, Vendor: PResponses, Raw: t.Raw})
 			}
 		}
 	}
@@ -354,6 +419,11 @@ func appendResponsesCallOutput(buf []byte, p Part, itemFirst *bool) []byte {
 }
 
 func buildResponses(r *Request) ([]byte, error) {
+	return buildResponsesWithDialect(r, r.Dialect)
+}
+
+func buildResponsesWithDialect(r *Request, dialect string) ([]byte, error) {
+	resolvedDialect := ResolveDialect(dialect, "", r.Model)
 	var instBuf strings.Builder
 	if s := chatJoinText(r.System); s != "" {
 		instBuf.WriteString(s)
@@ -433,7 +503,7 @@ func buildResponses(r *Request) ([]byte, error) {
 				buf = appendResponsesCallOutput(buf, p, &itemFirst)
 			}
 		default:
-			var hasImage, hasThink, hasCalls bool
+			var hasImage, hasMedia, hasThink, hasCalls bool
 			textParts := 0
 			singleText := ""
 			for _, p := range m.Parts {
@@ -446,6 +516,10 @@ func buildResponses(r *Request) ([]byte, error) {
 				case KImage:
 					if p.Image != nil && (p.Image.Data != "" || p.Image.URL != "") {
 						hasImage = true
+					}
+				case KMedia:
+					if p.Media != nil && (p.Media.Data != "" || p.Media.URL != "" || p.Media.FileID != "") {
+						hasMedia = true
 					}
 				case KThinking:
 					if p.Text != "" {
@@ -479,7 +553,7 @@ func buildResponses(r *Request) ([]byte, error) {
 				}
 				buf = append(buf, "]}"...)
 			}
-			if hasImage {
+			if hasImage || hasMedia {
 				if !itemFirst {
 					buf = append(buf, ',')
 				} else {
@@ -517,6 +591,55 @@ func buildResponses(r *Request) ([]byte, error) {
 							if p.Image.Detail != "" {
 								buf = append(buf, `,"detail":`...)
 								buf = appendJSONString(buf, p.Image.Detail)
+							}
+							buf = append(buf, '}')
+						}
+					case KMedia:
+						if p.Media == nil || (p.Media.Data == "" && p.Media.URL == "" && p.Media.FileID == "") {
+							continue
+						}
+						if !cpFirst {
+							buf = append(buf, ',')
+						} else {
+							cpFirst = false
+						}
+						switch p.Media.MediaType {
+						case "audio":
+							fmtName := strings.TrimPrefix(strings.ToLower(p.Media.MimeType), "audio/")
+							if fmtName == "" || fmtName == strings.ToLower(p.Media.MimeType) {
+								fmtName = "wav"
+							}
+							buf = append(buf, `{"type":"input_audio","input_audio":{"data":`...)
+							buf = appendJSONString(buf, p.Media.Data)
+							buf = append(buf, `,"format":`...)
+							buf = appendJSONString(buf, fmtName)
+							buf = append(buf, "}}"...)
+						case "video":
+							vuri := appendMediaDataURI(p.Media, "video/mp4")
+							buf = append(buf, `{"type":"video_url","video_url":{"url":`...)
+							buf = appendJSONString(buf, vuri)
+							if p.Media.FPS != nil && *p.Media.FPS > 0 {
+								buf = append(buf, `,"fps":`...)
+								buf = strconv.AppendInt(buf, int64(*p.Media.FPS), 10)
+							}
+							buf = append(buf, "}}"...)
+						default: // document
+							buf = append(buf, `{"type":"input_file"`...)
+							if p.Media.Data != "" {
+								buf = append(buf, `,"file_data":`...)
+								buf = appendJSONString(buf, appendMediaDataURI(p.Media, "application/pdf"))
+							}
+							if p.Media.URL != "" {
+								buf = append(buf, `,"file_url":`...)
+								buf = appendJSONString(buf, p.Media.URL)
+							}
+							if p.Media.FileID != "" {
+								buf = append(buf, `,"file_id":`...)
+								buf = appendJSONString(buf, p.Media.FileID)
+							}
+							if p.Media.Filename != "" {
+								buf = append(buf, `,"filename":`...)
+								buf = appendJSONString(buf, p.Media.Filename)
 							}
 							buf = append(buf, '}')
 						}
@@ -583,28 +706,82 @@ func buildResponses(r *Request) ([]byte, error) {
 	buf = append(buf, ']')
 
 	if len(r.Tools) > 0 {
+		toolsStart := len(buf)
 		buf = appendJSONFieldKey(buf, "tools", &first)
 		buf = append(buf, '[')
-		for i, t := range r.Tools {
-			if i > 0 {
-				buf = append(buf, ',')
+		emittedTools := 0
+		for _, t := range r.Tools {
+			tt := t.Type
+			if tt == "" || tt == "function" {
+				if emittedTools > 0 {
+					buf = append(buf, ',')
+				}
+				emittedTools++
+				buf = append(buf, `{"type":"function"`...)
+				if t.Name != "" {
+					buf = append(buf, `,"name":`...)
+					buf = appendJSONString(buf, t.Name)
+				}
+				if t.Description != "" {
+					buf = append(buf, `,"description":`...)
+					buf = appendJSONString(buf, t.Description)
+				}
+				if sc := bytes.TrimSpace(t.Schema); len(sc) > 0 && json.Valid(sc) {
+					buf = append(buf, `,"parameters":`...)
+					buf = append(buf, sc...)
+				}
+				buf = append(buf, '}')
+				continue
 			}
-			buf = append(buf, `{"type":"function"`...)
-			if t.Name != "" {
-				buf = append(buf, `,"name":`...)
-				buf = appendJSONString(buf, t.Name)
+			if t.Vendor == PResponses && len(t.Raw) > 0 && json.Valid(bytes.TrimSpace(t.Raw)) {
+				if emittedTools > 0 {
+					buf = append(buf, ',')
+				}
+				emittedTools++
+				buf = append(buf, bytes.TrimSpace(t.Raw)...)
+				continue
 			}
-			if t.Description != "" {
-				buf = append(buf, `,"description":`...)
-				buf = appendJSONString(buf, t.Description)
+			switch normBuiltinToolType(tt) {
+			case "web_search":
+				if emittedTools > 0 {
+					buf = append(buf, ',')
+				}
+				emittedTools++
+				if resolvedDialect == DialectDoubao {
+					buf = append(buf, `{"type":"web_search"}`...)
+				} else {
+					buf = append(buf, `{"type":"web_search_preview"}`...)
+				}
+			case "code_interpreter":
+				if emittedTools > 0 {
+					buf = append(buf, ',')
+				}
+				emittedTools++
+				buf = append(buf, `{"type":"code_interpreter"}`...)
+			case "file_search":
+				if emittedTools > 0 {
+					buf = append(buf, ',')
+				}
+				emittedTools++
+				buf = append(buf, `{"type":"file_search"}`...)
 			}
-			if sc := bytes.TrimSpace(t.Schema); len(sc) > 0 && json.Valid(sc) {
-				buf = append(buf, `,"parameters":`...)
-				buf = append(buf, sc...)
-			}
-			buf = append(buf, '}')
 		}
-		buf = append(buf, ']')
+		if emittedTools == 0 {
+			buf = buf[:toolsStart]
+			if len(buf) == 1 {
+				first = true
+			}
+		} else {
+			buf = append(buf, ']')
+		}
+	}
+	if resolvedDialect == DialectDoubao && r.ThinkingEnabled != nil {
+		buf = appendJSONFieldKey(buf, "thinking", &first)
+		if *r.ThinkingEnabled {
+			buf = append(buf, `{"type":"enabled"}`...)
+		} else {
+			buf = append(buf, `{"type":"disabled"}`...)
+		}
 	}
 	if r.ToolChoice != nil {
 		buf, err = appendJSONMarshalField(buf, "tool_choice", convertToolChoice(r.ToolChoice, PResponses), &first)
