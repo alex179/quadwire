@@ -200,13 +200,26 @@ same in magpie and new-api):
 
 | protocol | residue |
 |---|---|
-| Chat | partial tool calls, gemini signature replay, MiniMax think tag, legacy functions, seed/n/logprobs/logit_bias/penalties, user/audio/prediction |
+| Chat | partial tool calls, gemini signature replay, MiniMax think tag, legacy functions, seed/n/logprobs/logit_bias/penalties, user/audio/prediction, **image_url / image parts** (parse and build both drop them; found by running the checklist against the tree) |
 | Messages | defer_loading, media_type/source fields, domains, server-tool translation, citations/batch/container, asSent, byte-exact seal, TTL family |
 | Gemini | fileData, allowedFunctionNames, toolConfig, imageConfig/code-exec, safetySettings/cachedContent, live/bidi |
 | Responses | previous_response_id, WS dialect, reasoning seal, custom tool, hosted tools, compact, include |
 
 The signature survives only edges whose both sides carry a signature field
 (Anthropic, Gemini): 4 of 16 mesh edges, by design.
+
+### Operations and failure modes
+
+| situation | behaviour | knob |
+|---|---|---|
+| key slots full | FIFO queue of no bound; slot held until the handler returns (a stream's to its end); an agent gone leaves the queue unsent | `Options.KeyConcurrency` |
+| session cap | 429 naming the limit, before any provider is asked; a realtime socket is one conversation | `Options.MaxSessions` |
+| rpm window | room waited for after the concurrency slot, right before the send; past 2 min → 429 + Retry-After | `Options.RPMWindows` |
+| body stall | 90s without progress → cancel, close the conn, GetBody resend once; else errUploadStalled (the vendor never had the whole request) | `Options.Stall` |
+| socket failure | host shunned for 4×tick; whole requests over HTTP meanwhile | `Options.ShunTick` |
+| fact rows | queue 512 → flush at cap or on the 180s tick; affinity coalesced ≤90s; log ring 1MB / 10min | `FactSink` / `DataDir` |
+| crash mid-stream | the in-memory tail dies with the process; disk records nothing for that request (measured, kill -9) | FactSink durability |
+| unknown path/model | ProtoOfPath "" → passthrough candidate; serve's tries hand a pre-first-byte refusal to the next candidate | — |
 
 ### Review checklist, in order
 
