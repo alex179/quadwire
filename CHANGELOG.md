@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.2.3: 2026-12-24
+
+- **Fix `stallGuard` premature stream cancellation**: stopped calling
+  `defer cancel()` unconditionally on HTTP response header return inside
+  `stallGuard.RoundTrip`; wrapped `res.Body` in `cancelOnCloseBody` so
+  the attempt context stays active across real multi-second HTTP/TLS SSE
+  streams and cancels cleanly on `res.Body.Close()`.
+- **Skip empty Chat role-chunk deltas**: ignored empty `delta.content` and
+  `delta.reasoning_content` strings in `chatStreamDecoder.Feed` so OpenAI/vLLM
+  initial role frames (`{"delta":{"role":"assistant","content":""}}`) do not
+  emit spurious empty text blocks ahead of thinking or tool calls.
+
 ## v0.2.2: 2026-12-24
 
 ### Large-Context & Streaming Allocation Compression

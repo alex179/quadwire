@@ -651,10 +651,10 @@ func (d *chatStreamDecoder) Feed(_ string, data []byte) ([]Delta, error) {
 		d.ds = append(d.ds, Delta{Usage: &u})
 	}
 	for _, ch := range d.chunk.Choices {
-		if ch.Delta.Content != nil {
+		if ch.Delta.Content != nil && *ch.Delta.Content != "" {
 			d.ds = append(d.ds, Delta{Kind: KText, Text: *ch.Delta.Content})
 		}
-		if ch.Delta.ReasoningContent != nil {
+		if ch.Delta.ReasoningContent != nil && *ch.Delta.ReasoningContent != "" {
 			d.ds = append(d.ds, Delta{Kind: KThinking, Text: *ch.Delta.ReasoningContent})
 		}
 		for _, tc := range ch.Delta.ToolCalls {

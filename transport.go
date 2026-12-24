@@ -72,6 +72,17 @@ func (p *progressReader) idle() time.Duration {
 	return d
 }
 
+type cancelOnCloseBody struct {
+	io.ReadCloser
+	cancel context.CancelFunc
+}
+
+func (b *cancelOnCloseBody) Close() error {
+	err := b.ReadCloser.Close()
+	b.cancel()
+	return err
+}
+
 type stallGuard struct {
 	next  roundTripper
 	stall time.Duration
@@ -85,7 +96,6 @@ func (g *stallGuard) RoundTrip(r *http.Request) (*http.Response, error) {
 	pr := &progressReader{r: r.Body}
 	pr.lastNano.Store(time.Now().UnixNano())
 	ctx, cancel := context.WithCancel(origCtx)
-	defer cancel()
 	attemptReq := r.WithContext(ctx)
 	attemptReq.Body = pr
 
@@ -121,7 +131,16 @@ func (g *stallGuard) RoundTrip(r *http.Request) (*http.Response, error) {
 	}()
 
 	res, err := g.next.RoundTrip(attemptReq)
-	if err == nil || !stalled.Load() {
+	if err == nil {
+		if res != nil && res.Body != nil {
+			res.Body = &cancelOnCloseBody{ReadCloser: res.Body, cancel: cancel}
+		} else {
+			cancel()
+		}
+		return res, nil
+	}
+	cancel()
+	if !stalled.Load() {
 		return res, err
 	}
 	// Stalled while uploading: resend once on a fresh non-cancelled context.

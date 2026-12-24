@@ -825,3 +825,44 @@ func TestRPMRefusedReachable(t *testing.T) {
 		t.Fatalf("expected *rpmRefused, got %v", err)
 	}
 }
+
+func TestStallGuardSlowStreamNotCanceled(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "text/event-stream")
+		fl := w.(http.Flusher)
+		for i := range 5 {
+			_, _ = fmt.Fprintf(w, "data: chunk-%d\n\n", i)
+			fl.Flush()
+			time.Sleep(15 * time.Millisecond)
+		}
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+		fl.Flush()
+	}))
+	defer up.Close()
+
+	sg := &stallGuard{next: rtAdapter{http.DefaultTransport}, stall: 5 * time.Second}
+	req, err := http.NewRequest(http.MethodPost, up.URL+"/v1/chat/completions", strings.NewReader(`{"stream":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := sg.RoundTrip(req)
+	if err != nil {
+		t.Fatalf("RoundTrip failed: %v", err)
+	}
+	raw, err := io.ReadAll(res.Body)
+	closeErr := res.Body.Close()
+	if err != nil || closeErr != nil {
+		t.Fatalf("reading slow stream failed: readErr=%v closeErr=%v", err, closeErr)
+	}
+	got := string(raw)
+	for i := range 5 {
+		want := fmt.Sprintf("data: chunk-%d", i)
+		if !strings.Contains(got, want) {
+			t.Fatalf("missing %q in stream body: %q", want, got)
+		}
+	}
+	if !strings.Contains(got, "data: [DONE]") {
+		t.Fatalf("missing [DONE] in stream body: %q", got)
+	}
+}
