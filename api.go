@@ -13,7 +13,7 @@ import (
 // transport chain, the IR — is internal; a caller configures and runs it.
 
 // Version is the SDK version.
-const Version = "0.1.0"
+const Version = "0.1.1"
 
 // Record is one request's fact row: what the fact writer keeps and what a
 // FactSink sees. Usage is the sniffed or decoded usage; Counted says it

@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.1.1 — 2026-12-24
+
+- LICENSE copyright holder: quadwire contributors, not the pre-rename
+  product name (the rename's file globs missed the extension-less
+  LICENSE). A module proxy caches a version's zip immutably, so the fix
+  ships as a new version string rather than a moved tag.
+
 ## v0.1.0 — 2026-12-24
 
 First open-source release.
