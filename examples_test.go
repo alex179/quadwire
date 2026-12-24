@@ -21,6 +21,7 @@ func ExampleGateway() {
 		BaseURL:  up.URL,
 		FactSink: sinkFunc(func(rec Record) { rows <- rec }),
 	})
+	defer g.Close()
 	req, _ := http.NewRequest(http.MethodPost, "/v1/chat/completions",
 		strings.NewReader(`{"model":"m","stream":true,"messages":[{"role":"user","content":"hi"}]}`))
 	rec := httptest.NewRecorder()
@@ -35,15 +36,16 @@ func ExampleGateway() {
 func ExampleGateway_translate() {
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w,
-			"event: message_start\ndata: {\"type\":\"message_start\"}\n\n"+
+			"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":4}}}\n\n"+
 				"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"pong.\"}}\n\n"+
-				"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"input_tokens\":4,\"output_tokens\":26}}\n\n"+
+				"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":26}}\n\n"+
 				"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
 	}))
 	defer up.Close()
 
 	var sink Record
 	g := NewGateway(Options{BaseURL: up.URL, UpstreamProto: PAnthropic, FactSink: sinkFunc(func(r Record) { sink = r })})
+	defer g.Close()
 	req, _ := http.NewRequest(http.MethodPost, "/v1/chat/completions",
 		strings.NewReader(`{"model":"m","stream":true,"messages":[{"role":"user","content":"hi"}]}`))
 	rec := httptest.NewRecorder()

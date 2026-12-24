@@ -1,19 +1,27 @@
 package quadwire
 
 import (
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"time"
 )
 
-// The public surface: Options, NewGateway, Handler, ServeHTTP, FactSink.
+// The public surface: Options, NewGateway, Handler, ServeHTTP, Close, FactSink.
 // Everything else — the guard chain, the slots, the RPM window, the
 // transport chain, the IR — is internal; a caller configures and runs it.
 
 // Version is the SDK version.
-const Version = "0.1.1"
+const Version = "0.2.0"
+
+// defaultMaxBodyBytes caps incoming request bodies at 32 MiB.
+const defaultMaxBodyBytes int64 = 32 << 20
 
 // Record is one request's fact row: what the fact writer keeps and what a
 // FactSink sees. Usage is the sniffed or decoded usage; Counted says it
@@ -29,17 +37,16 @@ type Record struct {
 	At            time.Time
 }
 
-// FactSink receives Record rows. The file sink (DataDir) writes the three
-// observed rhythms: coalesced affinity, batched calls, inner-ring log. A
-// nil Options.FactSink means the file sink.
+// FactSink receives Record rows. The file sink (DataDir) writes coalesced
+// affinity, batched call rows, and an inner-ring log. A nil Options.FactSink
+// means the file sink.
 type FactSink interface {
 	Record(rec Record)
 }
 
 // Options configures NewGateway.
 type Options struct {
-	// BaseURL is the upstream origin. Empty means the observed default,
-	// the koranxz candidate.
+	// BaseURL is the upstream origin. Empty means https://api.openai.com.
 	BaseURL string
 	// RT is the transport the chain sits on. Nil means http.DefaultTransport.
 	RT http.RoundTripper
@@ -47,22 +54,26 @@ type Options struct {
 	FactSink FactSink
 	// DataDir is where the file sink writes. Empty means ./quadwire-facts.
 	DataDir string
-	// KeyConcurrency is the per-gateway-key slot count (key_slots.go).
+	// KeyConcurrency is the per-gateway-key slot count.
 	KeyConcurrency int
-	// MaxSessions is the per-key conversation cap (session_cap.go).
+	// MaxSessions is the per-key conversation cap.
 	MaxSessions int
-	// RPMWindows maps a provider key/account (the chain's who()) to its
-	// per-minute limit (rpm.go).
+	// RPMWindows maps a provider key/account (X-Quadwire-Who) to its
+	// per-minute limit.
 	RPMWindows map[string]int
-	// Stall bounds a request body's sending (upstream_stall.go). Zero means
-	// 90s.
+	// Stall bounds a request body's sending. Zero means 90s.
 	Stall time.Duration
-	// ShunTick is the socket shun window unit (codex_socket.go). Zero means
-	// 30s.
+	// ShunTick is the socket shun window unit. Zero means 30s.
 	ShunTick time.Duration
-	// UpstreamProto is what the default candidate speaks. Empty means
-	// PChat.
+	// UpstreamProto is what the default candidate speaks. Empty means PChat.
 	UpstreamProto string
+	// MaxBodyBytes caps incoming request body size. Zero or negative means 32 MiB.
+	MaxBodyBytes int64
+	// UpstreamAPIKey is an optional API key injected onto upstream requests.
+	UpstreamAPIKey string
+	// ProviderName labels the upstream provider in Record rows and fallback
+	// RPM routing. Empty defaults to the host of BaseURL.
+	ProviderName string
 }
 
 // rtAdapter lifts an http.RoundTripper onto the internal chain interface.
@@ -72,23 +83,29 @@ func (a rtAdapter) RoundTrip(r *http.Request) (*http.Response, error) {
 	return a.rt.RoundTrip(r)
 }
 
-// Gateway is the runtime: the guard chain, the IR seam and the attempt
+// Gateway is the runtime: the guard chain, the IR seam, and the attempt
 // loop, wired from Options.
 type Gateway struct {
-	slots         *keySlotGate
-	sessions      *sessionCap
-	rt            roundTripper
-	facts         FactSink
-	base          string
-	chain         roundTripper
-	upstreamProto string
+	slots          *keySlotGate
+	sessions       *sessionCap
+	rt             roundTripper
+	facts          FactSink
+	base           string
+	chain          roundTripper
+	upstreamProto  string
+	provider       string
+	upstreamAPIKey string
+	maxBodyBytes   int64
+	h              http.Handler
+	idSeq          atomic.Uint64
 }
 
 // NewGateway wires the runtime.
 func NewGateway(o Options) *Gateway {
 	if o.BaseURL == "" {
-		o.BaseURL = "https://koranxz.duckdns.org"
+		o.BaseURL = "https://api.openai.com"
 	}
+	o.BaseURL = strings.TrimRight(o.BaseURL, "/")
 	rt := o.RT
 	if rt == nil {
 		rt = http.DefaultTransport
@@ -102,18 +119,33 @@ func NewGateway(o Options) *Gateway {
 	if o.UpstreamProto == "" {
 		o.UpstreamProto = PChat
 	}
+	provider := o.ProviderName
+	if provider == "" {
+		if u, err := url.Parse(o.BaseURL); err == nil && u.Host != "" {
+			provider = u.Host
+		} else {
+			provider = "upstream"
+		}
+	}
+	maxBody := o.MaxBodyBytes
+	if maxBody <= 0 {
+		maxBody = defaultMaxBodyBytes
+	}
 	windows := map[string]*rpmWindow{}
 	for who, limit := range o.RPMWindows {
 		windows[who] = newRPM(limit)
 	}
 	g := &Gateway{
-		slots:         newKeySlotGate(),
-		sessions:      &sessionCap{caps: map[string]int{}, out: map[string]int{}},
-		rt:            rt,
-		facts:         o.FactSink,
-		base:          o.BaseURL,
-		upstreamProto: o.UpstreamProto,
-		chain:         newChain(windows, rt, o.Stall, o.ShunTick),
+		slots:          newKeySlotGate(),
+		sessions:       &sessionCap{caps: map[string]int{}, out: map[string]int{}},
+		rt:             rtAdapter{rt: rt},
+		facts:          o.FactSink,
+		base:           o.BaseURL,
+		upstreamProto:  o.UpstreamProto,
+		provider:       provider,
+		upstreamAPIKey: o.UpstreamAPIKey,
+		maxBodyBytes:   maxBody,
+		chain:          newChain(windows, rtAdapter{rt: rt}, o.Stall, o.ShunTick),
 	}
 	if g.facts == nil {
 		dir := o.DataDir
@@ -129,15 +161,38 @@ func NewGateway(o Options) *Gateway {
 	if o.MaxSessions > 0 {
 		g.sessions.defaultCap = o.MaxSessions
 	}
+	g.h = g.buildHandler()
 	return g
 }
 
-// Handler composes the observed guard chain around the endpoint.
-func (g *Gateway) Handler() http.Handler {
+func (g *Gateway) buildHandler() http.Handler {
 	return g.handler(func(w http.ResponseWriter, r *http.Request) {
-		body, _ := io.ReadAll(r.Body)
+		maxBytes := g.maxBodyBytes
+		if maxBytes <= 0 {
+			maxBytes = defaultMaxBodyBytes
+		}
+		defer r.Body.Close()
+		r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				writeJSONError(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "request body too large")
+				return
+			}
+			writeJSONError(w, http.StatusBadRequest, "invalid_request_error", "failed to read request body")
+			return
+		}
 		g.serve(w, r, body)
 	})
+}
+
+// Handler returns the composed guard chain around the gateway endpoint.
+func (g *Gateway) Handler() http.Handler {
+	if g.h != nil {
+		return g.h
+	}
+	return g.buildHandler()
 }
 
 // ServeHTTP lets a *Gateway be an http.Handler directly.
@@ -145,16 +200,26 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	g.Handler().ServeHTTP(w, r)
 }
 
+// Close flushes and stops background resources owned by the gateway (such as
+// the default file FactSink).
+func (g *Gateway) Close() error {
+	if c, ok := g.facts.(interface{ Close() error }); ok {
+		return c.Close()
+	}
+	return nil
+}
+
 // record hands one fact row to the sink.
 func (g *Gateway) record(a attempt, stream bool, u *Usage) {
+	now := time.Now()
 	rec := Record{
-		ID:            a.model + "#" + time.Now().Format("150405.000000"),
+		ID:            fmt.Sprintf("%s#%d-%d", a.model, now.UnixMicro(), g.idSeq.Add(1)),
 		Provider:      a.provider,
 		Model:         a.model,
 		ClientProto:   a.ClientProto,
 		UpstreamProto: a.proto,
 		Stream:        stream,
-		At:            time.Now(),
+		At:            now,
 	}
 	if u != nil {
 		rec.Usage = *u

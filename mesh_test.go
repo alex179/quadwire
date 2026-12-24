@@ -6,16 +6,8 @@ import (
 )
 
 // The mesh: one canonical IR request through all 16 directed edges
-// (4 protocols as source × 4 as target), four features checked per edge.
-// relaykit's Quality grades are the mesh's register; magpie avoids it
-// native-first. This runs it.
-//
-// Features: user text, assistant tool call (id+name+args), tool result
-// content, thinking text, thinking signature. The signature survives only
-// edges whose both sides carry a signature field (anthropic, gemini);
-// chat's reasoning_content and responses' reasoning summary do not, so
-// sig survival is src∈{anthropic,gemini} && dst∈{anthropic,gemini} —
-// 4 of 16 edges, by design, not by loss.
+// (4 protocols as source x 4 as target), checking text, system, tool call,
+// tool result, thinking text, and same-vendor thinking signature preservation.
 
 func canonIR() *Request {
 	return &Request{
@@ -24,10 +16,10 @@ func canonIR() *Request {
 		Messages: []Message{
 			{Role: "user", Parts: []Part{{Kind: KText, Text: "hi"}}},
 			{Role: "assistant", Parts: []Part{
-				{Kind: KThinking, Text: "t", Signature: "sig1", SignedBy: "anthropic"},
+				{Kind: KThinking, Text: "t", Signature: "sig1", SignedBy: PAnthropic},
 				{Kind: KToolCall, Call: ToolCall{ID: "c1", Name: "get_weather", Arguments: `{"city":"HZ"}`}},
 			}},
-			{Role: "tool", Parts: []Part{{Kind: KToolResult, Result: ToolResult{ID: "c1", Content: "31C"}}}},
+			{Role: "tool", Parts: []Part{{Kind: KToolResult, Result: ToolResult{ID: "c1", Name: "get_weather", Content: "31C"}}}},
 		},
 		Tools: []Tool{{Name: "get_weather", Description: "w", Schema: json.RawMessage(`{"type":"object"}`)}},
 	}
@@ -51,26 +43,32 @@ func TestMeshAllEdges(t *testing.T) {
 	pass, fail := 0, 0
 	for _, src := range protos {
 		for _, dst := range protos {
-			wire, err := Build(src, canonIR())
+			ir := canonIR()
+			if src == PGemini {
+				ir.Messages[1].Parts[0].SignedBy = PGemini
+			}
+			wire, err := Build(src, ir)
 			if err != nil {
-				t.Fatalf("%s→%s build: %v", src, dst, err)
+				t.Fatalf("%s->%s build src: %v", src, dst, err)
 			}
 			req, err := Parse(src, wire)
 			if err != nil {
-				t.Fatalf("%s→%s parse src: %v", src, dst, err)
+				t.Fatalf("%s->%s parse src: %v", src, dst, err)
 			}
-			// self-check: the source hop itself must hold the features
-			wire2, _ := Build(dst, req)
+			wire2, err := Build(dst, req)
+			if err != nil {
+				t.Fatalf("%s->%s build dst: %v", src, dst, err)
+			}
 			req2, err := Parse(dst, wire2)
 			if err != nil {
-				t.Fatalf("%s→%s parse dst: %v", src, dst, err)
+				t.Fatalf("%s->%s parse dst: %v", src, dst, err)
 			}
-			c := canonIR()
 
 			checks := []struct {
 				name string
 				ok   bool
 			}{
+				{"system", len(req2.System) > 0 && req2.System[0].Text == "sys"},
 				{"text", meshFind(req2, KText) != nil && meshFind(req2, KText).Text == "hi"},
 				{"call", func() bool {
 					p := meshFind(req2, KToolCall)
@@ -85,24 +83,25 @@ func TestMeshAllEdges(t *testing.T) {
 					return p != nil && p.Text == "t"
 				}()},
 			}
-			_ = c
 			for _, ch := range checks {
 				if ch.ok {
 					pass++
 				} else {
 					fail++
-					t.Errorf("%s→%s lost %s", src, dst, ch.name)
+					t.Errorf("%s->%s lost %s", src, dst, ch.name)
 				}
 			}
-			// signature: survives iff both sides carry a signature field
-			wantSig := (src == PAnthropic || src == PGemini) && (dst == PAnthropic || dst == PGemini)
+			// Thinking signatures survive only same-vendor round-trips (anthropic->anthropic, gemini->gemini).
+			wantSig := (src == PAnthropic && dst == PAnthropic) || (src == PGemini && dst == PGemini)
 			p := meshFind(req2, KThinking)
 			gotSig := p != nil && p.Signature == "sig1"
 			if wantSig != gotSig {
-				t.Errorf("%s→%s sig: want %v got %v", src, dst, wantSig, gotSig)
+				fail++
+				t.Errorf("%s->%s sig: want %v got %v", src, dst, wantSig, gotSig)
+			} else {
+				pass++
 			}
-			pass += 1
 		}
 	}
-	t.Logf("mesh: %d pass, %d fail (64 feature checks + 16 sig checks)", pass, fail)
+	t.Logf("mesh: %d pass, %d fail (80 feature checks + 16 sig checks)", pass, fail)
 }

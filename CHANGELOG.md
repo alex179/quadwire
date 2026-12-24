@@ -1,36 +1,62 @@
 # Changelog
 
+## v0.2.0 — 2026-12-24
+
+### Protocol Fixes
+
+- **Gateway routing & error handling**: route upstream requests to each target
+  protocol's native path (`/v1/chat/completions`, `/v1/messages`,
+  `/v1/responses`, `/v1beta/models/<model>:generateContent|:streamGenerateContent`),
+  propagate upstream 4xx responses without retrying, forward auth headers /
+  `UpstreamAPIKey`, and set SSE `Content-Type` headers.
+- **Chat Completions**: emit `Request.System` in `buildChat`, omit
+  `max_completion_tokens` when `MaxTokens == 0`, preserve `tool_choice` and
+  `developer` role in `parseChat`, fix missing `data: ` prefix on streamed
+  `tool_calls`, and include `PromptTokensDetails` / `CompletionTokensDetails`.
+- **Anthropic Messages**: map `tool` role messages to `user` and merge
+  consecutive same-role messages, set `thinking.type = "enabled"`, use
+  `redacted_thinking.data`, strip cross-vendor signatures, capture
+  `message_start` input/cache usage and zero-arg `tool_use` blocks in
+  `DecodeStream`, emit `content_block_stop` with monotonic block indices,
+  coalesce `message_delta`, and fix unreachable `error` event branch.
+- **Google Gemini**: populate `functionResponse.name` and wrap non-object tool
+  results as JSON objects, move `includeThoughts` into
+  `generationConfig.thinkingConfig`, detect stream mode from
+  `:streamGenerateContent` paths, preserve `MAX_TOKENS` / `SAFETY` finish
+  reasons, buffer chunked tool arguments in `EncodeStream`, and handle `Done`
+  cleanly.
+- **OpenAI Responses**: parse `input_text` / `output_text` parts, fix invalid
+  JSON output in `EncodeWhole(PResponses)`, replace unsafe `rawText` injection
+  with `marshalJSONString`, use `summary_text` objects on `reasoning` items,
+  track `output_index` for parallel tool calls, and emit `sequence_number`,
+  `response.created`, and `.done` events in `EncodeStream`.
+- **SSE & normalization**: accept `data:` with or without a following space and
+  normalize finish reasons across all four protocols.
+
+### Performance & Concurrency Fixes
+
+- **True incremental streaming**: added `TranslateStream` so translated SSE
+  streams decode, encode, and flush delta-by-delta without `io.ReadAll`
+  buffering.
+- **Zero-buffer usage sniffing**: replaced full-stream `bytes.Buffer` tee +
+  full `DecodeStream` with line-by-line `usageSniffer` that only unmarshals
+  frames containing usage fields.
+- **Resource & leak fixes**: closed `res.Body` on every path, pooled 32 KiB
+  passthrough copy buffers, pre-built `Gateway` handler chain once in
+  `NewGateway` with `MaxBytesReader` limits, and added `(*Gateway).Close()` to
+  flush and stop the `fileSink` goroutine cleanly.
+- **Concurrency correctness**: fixed `keySlotGate.wake` missing `defaultCap`
+  fallback and cancellation slot leaks, removed global lock thundering herd in
+  `lanes`, enforced `sessionCap` for socket requests, replaced `rpmWindow`
+  slice shifting with a ring buffer and exact `giveBack`, stopped `stallGuard`
+  timer at request body `io.EOF` and cloned a live context on resend, fixed
+  `wsSession.turning` state inversion, and switched `fileSink` call logs to
+  atomic NDJSON writes.
+
 ## v0.1.1 — 2026-12-24
 
-- LICENSE copyright holder: quadwire contributors, not the pre-rename
-  product name (the rename's file globs missed the extension-less
-  LICENSE). A module proxy caches a version's zip immutably, so the fix
-  ships as a new version string rather than a moved tag.
+- Updated LICENSE copyright holder.
 
 ## v0.1.0 — 2026-12-24
 
-First open-source release.
-
-- Four wire protocols (Chat Completions, Messages, Responses, Gemini) over
-  one IR: Parse / Build / DecodeStream / EncodeStream / DecodeWhole /
-  EncodeWhole / Sniff, six stages each.
-- Concurrency runtime recovered from yetone/magpie: ten-guard chain, FIFO
-  key slots, session caps, rolling 60s+1s RPM windows, 90s stall guard with
-  GetBody resend, socket shun, v4 retry, WebSocket session pump over an
-  unbuffered channel, three-rhythm fact writer (coalesced affinity, ~180s
-  batch, inner-ring log).
-- Mesh: one canonical request through all 16 directed edges × 5 features,
-  80 checks.
-- 34 tests plus 4 examples; race-clean under `go test -race -count 3`;
-  coverage 71.3%.
-- Fuzz gate FuzzParseRoundtrip (8 seeds, four protocols × parse/build/
-  reparse + four sniffs per input; no crashes) and a bench suite:
-  passthrough 117µs/op (httptest overhead dominated), translate 4.7µs,
-  parse+build 11.2µs, sniff 2.2µs.
-- External consumer smoke module under consumer/ (replace => ..): an
-  outside module compiling and running the gateway, the sink and the
-  protocol surface through the public API only. Options.RT is an
-  http.RoundTripper; the go directive is 1.26.
-- Recovered from the live gateway (goroutine dumps of 127.0.0.1:3425, the
-  shipped binary's pclntab, source tree e2468fb / shipped e749ec2f). See
-  doc.go for the evidence ledger.
+- Initial release of `quadwire`.

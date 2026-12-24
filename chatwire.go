@@ -1,25 +1,23 @@
 package quadwire
 
 import (
+	"bytes"
 	"encoding/json"
 	"strings"
 )
 
-// Chat Completions wire. The whitelist this builder writes is magpie's
-// buildChat write set minus the quirk layer: roles (user/assistant/system/
-// tool), tools+tool_choice+tool_calls, stream+include_usage, reasoning
-// (reasoning_content), max_tokens|max_completion_tokens. logprobs, n,
-// seed, logit_bias, penalties, user, audio ride passthrough only, as in
-// magpie's builder.
+// Chat Completions wire codec.
+
+type cwToolFunc struct {
+	Name      string `json:"name,omitempty"`
+	Arguments string `json:"arguments,omitempty"`
+}
 
 type cwToolCall struct {
-	ID       string `json:"id,omitempty"`
-	Type     string `json:"type,omitempty"`
-	Index    *int   `json:"index,omitempty"`
-	Function *struct {
-		Name      string `json:"name,omitempty"`
-		Arguments string `json:"arguments,omitempty"`
-	} `json:"function,omitempty"`
+	ID       string      `json:"id,omitempty"`
+	Type     string      `json:"type,omitempty"`
+	Index    *int        `json:"index,omitempty"`
+	Function *cwToolFunc `json:"function,omitempty"`
 }
 
 type cwMsg struct {
@@ -71,15 +69,20 @@ type cwUsage struct {
 	PromptTokensDetails *struct {
 		CachedTokens int `json:"cached_tokens,omitempty"`
 	} `json:"prompt_tokens_details,omitempty"`
+	CompletionTokensDetails *struct {
+		ReasoningTokens int `json:"reasoning_tokens,omitempty"`
+	} `json:"completion_tokens_details,omitempty"`
+}
+
+type cwChoice struct {
+	Delta        cwDelta `json:"delta"`
+	Message      *cwMsg  `json:"message,omitempty"`
+	FinishReason string  `json:"finish_reason,omitempty"`
 }
 
 type cwChunk struct {
-	Choices []struct {
-		Delta        cwDelta `json:"delta"`
-		Message      *cwMsg  `json:"message,omitempty"`
-		FinishReason string  `json:"finish_reason,omitempty"`
-	} `json:"choices"`
-	Usage *cwUsage `json:"usage,omitempty"`
+	Choices []cwChoice `json:"choices"`
+	Usage   *cwUsage   `json:"usage,omitempty"`
 }
 
 func cwContentText(raw json.RawMessage) string {
@@ -97,7 +100,8 @@ func cwContentText(raw json.RawMessage) string {
 	if json.Unmarshal(raw, &parts) == nil {
 		var sb strings.Builder
 		for _, p := range parts {
-			if p.Type == "text" {
+			switch p.Type {
+			case "text", "input_text", "output_text":
 				sb.WriteString(p.Text)
 			}
 		}
@@ -106,37 +110,76 @@ func cwContentText(raw json.RawMessage) string {
 	return ""
 }
 
+func parseChatUsage(u *cwUsage) Usage {
+	out := Usage{Protocol: PChat, Counted: true}
+	if u.PromptTokens != nil {
+		out.Prompt = *u.PromptTokens
+	}
+	if u.CompletionTokens != nil {
+		out.Completion = *u.CompletionTokens
+	}
+	if u.PromptTokensDetails != nil {
+		out.CachedRead = u.PromptTokensDetails.CachedTokens
+	}
+	if u.CompletionTokensDetails != nil {
+		out.Reasoning = u.CompletionTokensDetails.ReasoningTokens
+	}
+	return out
+}
+
+func buildChatUsage(u Usage) *cwUsage {
+	out := &cwUsage{
+		PromptTokens:     &u.Prompt,
+		CompletionTokens: &u.Completion,
+	}
+	if u.CachedRead > 0 {
+		out.PromptTokensDetails = &struct {
+			CachedTokens int `json:"cached_tokens,omitempty"`
+		}{CachedTokens: u.CachedRead}
+	}
+	if u.Reasoning > 0 {
+		out.CompletionTokensDetails = &struct {
+			ReasoningTokens int `json:"reasoning_tokens,omitempty"`
+		}{ReasoningTokens: u.Reasoning}
+	}
+	return out
+}
+
 func parseChat(body []byte) (*Request, error) {
 	var r cwReq
 	if err := json.Unmarshal(body, &r); err != nil {
 		return nil, err
 	}
-	req := &Request{Model: r.Model, Reasoning: r.ReasoningEffort, Stream: r.Stream}
+	req := &Request{
+		Model:          r.Model,
+		Reasoning:      r.ReasoningEffort,
+		Stream:         r.Stream,
+		ToolChoice:     r.ToolChoice,
+		Stop:           r.Stop,
+		ResponseFormat: r.ResponseFormat,
+		ServiceTier:    r.ServiceTier,
+		CacheKey:       r.PromptCacheKey,
+		Temperature:    r.Temperature,
+		TopP:           r.TopP,
+	}
 	if r.MaxCompletionTokens != nil {
 		req.MaxTokens = *r.MaxCompletionTokens
 	} else if r.MaxTokens != nil {
 		req.MaxTokens = *r.MaxTokens
 	}
-	req.Stop = r.Stop
-	req.ResponseFormat = r.ResponseFormat
-	req.ServiceTier = r.ServiceTier
-	req.CacheKey = r.PromptCacheKey
-	req.Temperature = r.Temperature
-	req.TopP = r.TopP
 	for _, t := range r.Tools {
 		req.Tools = append(req.Tools, Tool{Name: t.Function.Name, Description: t.Function.Description, Schema: t.Function.Parameters})
 	}
 	for _, m := range r.Messages {
 		switch m.Role {
-		case "system":
+		case "system", "developer":
 			if t := cwContentText(m.Content); t != "" {
 				req.System = append(req.System, Part{Kind: KText, Text: t})
 			}
 		case "tool":
 			req.Messages = append(req.Messages, Message{Role: "tool", Parts: []Part{{Kind: KToolResult, Result: ToolResult{ID: m.ToolCallID, Content: cwContentText(m.Content)}}}})
 		case "assistant":
-			var msg Message
-			msg.Role = "assistant"
+			msg := Message{Role: "assistant"}
 			if m.ReasoningContent != "" {
 				msg.Parts = append(msg.Parts, Part{Kind: KThinking, Text: m.ReasoningContent})
 			}
@@ -151,8 +194,7 @@ func parseChat(body []byte) (*Request, error) {
 			}
 			req.Messages = append(req.Messages, msg)
 		default: // user
-			var msg Message
-			msg.Role = "user"
+			msg := Message{Role: "user"}
 			if t := cwContentText(m.Content); t != "" {
 				msg.Parts = append(msg.Parts, Part{Kind: KText, Text: t})
 			}
@@ -163,68 +205,79 @@ func parseChat(body []byte) (*Request, error) {
 }
 
 func buildChat(r *Request) ([]byte, error) {
-	out := cwReq{Model: r.Model, Stream: r.Stream, ReasoningEffort: r.Reasoning, MaxCompletionTokens: &r.MaxTokens}
+	out := cwReq{
+		Model:           r.Model,
+		Stream:          r.Stream,
+		ReasoningEffort: r.Reasoning,
+		Stop:            r.Stop,
+		ResponseFormat:  r.ResponseFormat,
+		ServiceTier:     r.ServiceTier,
+		PromptCacheKey:  r.CacheKey,
+		Temperature:     r.Temperature,
+		TopP:            r.TopP,
+	}
+	if r.MaxTokens > 0 {
+		maxT := r.MaxTokens
+		out.MaxCompletionTokens = &maxT
+	}
 	if r.Stream {
 		out.StreamOptions = &struct {
 			IncludeUsage bool `json:"include_usage"`
 		}{IncludeUsage: true}
 	}
 	if r.ToolChoice != nil {
-		out.ToolChoice = r.ToolChoice
+		out.ToolChoice = convertToolChoice(r.ToolChoice, PChat)
 	}
-	out.Stop = r.Stop
-	out.ResponseFormat = r.ResponseFormat
-	out.ServiceTier = r.ServiceTier
-	out.PromptCacheKey = r.CacheKey
-	out.Temperature = r.Temperature
-	out.TopP = r.TopP
 	for _, t := range r.Tools {
 		var ct cwTool
 		ct.Type = "function"
 		ct.Function.Name, ct.Function.Description, ct.Function.Parameters = t.Name, t.Description, t.Schema
 		out.Tools = append(out.Tools, ct)
 	}
+	if sys := chatJoinText(r.System); sys != "" {
+		out.Messages = append(out.Messages, cwMsg{Role: "system", Content: marshalJSONString(sys)})
+	}
 	for _, m := range r.Messages {
 		switch m.Role {
-		case "system":
-			out.Messages = append(out.Messages, cwMsg{Role: "system", Content: json.RawMessage(`"` + jsonText(chatJoinText(m.Parts)) + `"`)})
+		case "system", "developer":
+			if sys := chatJoinText(m.Parts); sys != "" {
+				out.Messages = append(out.Messages, cwMsg{Role: m.Role, Content: marshalJSONString(sys)})
+			}
 		case "tool":
 			for _, p := range m.Parts {
-				out.Messages = append(out.Messages, cwMsg{Role: "tool", ToolCallID: p.Result.ID, Content: json.RawMessage(`"` + jsonText(p.Result.Content) + `"`)})
+				out.Messages = append(out.Messages, cwMsg{Role: "tool", ToolCallID: p.Result.ID, Content: marshalJSONString(p.Result.Content)})
 			}
 		default:
-			var msg cwMsg
-			msg.Role = m.Role
-			var content string
-			var thinking string
+			var contentBuf, thinkBuf strings.Builder
 			var calls []cwToolCall
+			var results []cwMsg
 			for _, p := range m.Parts {
 				switch p.Kind {
 				case KText:
-					content += p.Text
+					contentBuf.WriteString(p.Text)
 				case KThinking:
-					thinking += p.Text
+					thinkBuf.WriteString(p.Text)
 				case KToolCall:
-					calls = append(calls, cwToolCall{ID: p.Call.ID, Type: "function", Function: &struct {
-						Name      string `json:"name,omitempty"`
-						Arguments string `json:"arguments,omitempty"`
-					}{Name: p.Call.Name, Arguments: p.Call.Arguments}})
+					calls = append(calls, cwToolCall{
+						ID:       p.Call.ID,
+						Type:     "function",
+						Function: &cwToolFunc{Name: p.Call.Name, Arguments: p.Call.Arguments},
+					})
+				case KToolResult:
+					results = append(results, cwMsg{Role: "tool", ToolCallID: p.Result.ID, Content: marshalJSONString(p.Result.Content)})
 				}
 			}
-			msg.ReasoningContent = thinking
-			msg.ToolCalls = calls
-			// a tool_result part on a user message (Anthropic and Gemini
-			// put tool results there) leaves as its own tool message; an
-			// empty shell around them does not land
-			var results []cwMsg
-			for _, p := range m.Parts {
-				if p.Kind == KToolResult {
-					results = append(results, cwMsg{Role: "tool", ToolCallID: p.Result.ID, Content: json.RawMessage(`"` + jsonText(p.Result.Content) + `"`)})
-				}
-			}
-			// an empty shell does not land — unless it carries thinking
+			content := contentBuf.String()
+			thinking := thinkBuf.String()
 			if content != "" || len(calls) > 0 || thinking != "" {
-				msg.Content = json.RawMessage(`"` + jsonText(content) + `"`)
+				msg := cwMsg{
+					Role:             m.Role,
+					ReasoningContent: thinking,
+					ToolCalls:        calls,
+				}
+				if content != "" {
+					msg.Content = marshalJSONString(content)
+				}
 				out.Messages = append(out.Messages, msg)
 			}
 			out.Messages = append(out.Messages, results...)
@@ -243,116 +296,146 @@ func chatJoinText(parts []Part) string {
 	return sb.String()
 }
 
-func jsonText(s string) string {
-	b, _ := json.Marshal(s)
-	return string(b[1 : len(b)-1])
-}
+type chatStreamDecoder struct{}
 
-// chat deltas: content, reasoning_content, tool_calls by index, finish,
-// usage on the last frame.
-func decodeChat(data []byte) ([]Delta, error) {
+func newChatStreamDecoder() streamDecoder { return &chatStreamDecoder{} }
+
+func (d *chatStreamDecoder) Feed(_ string, data []byte) ([]Delta, error) {
+	if bytes.Equal(data, []byte("[DONE]")) {
+		return []Delta{{Done: true}}, nil
+	}
+	var c cwChunk
+	if json.Unmarshal(data, &c) != nil {
+		return nil, nil
+	}
 	var ds []Delta
-	for _, line := range strings.Split(string(data), "\n") {
-		line = strings.TrimSpace(line)
-		if !strings.HasPrefix(line, "data: ") {
-			continue
+	if c.Usage != nil {
+		u := parseChatUsage(c.Usage)
+		ds = append(ds, Delta{Usage: &u})
+	}
+	for _, ch := range c.Choices {
+		if ch.Delta.Content != nil {
+			ds = append(ds, Delta{Kind: KText, Text: *ch.Delta.Content})
 		}
-		if strings.TrimPrefix(line, "data: ") == "[DONE]" {
-			ds = append(ds, Delta{Done: true})
-			continue
+		if ch.Delta.ReasoningContent != nil {
+			ds = append(ds, Delta{Kind: KThinking, Text: *ch.Delta.ReasoningContent})
 		}
-		var c cwChunk
-		if json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &c) != nil {
-			continue
+		for _, tc := range ch.Delta.ToolCalls {
+			delta := Delta{Kind: KToolCall}
+			if tc.Index != nil {
+				delta.ToolIndex = *tc.Index
+			}
+			if tc.ID != "" {
+				delta.ToolID = tc.ID
+			}
+			if tc.Function != nil {
+				delta.ToolName = tc.Function.Name
+				delta.ArgsDelta = tc.Function.Arguments
+			}
+			ds = append(ds, delta)
 		}
-		if c.Usage != nil {
-			u := &Usage{Protocol: PChat}
-			if c.Usage.PromptTokens != nil {
-				u.Prompt = *c.Usage.PromptTokens
-			}
-			if c.Usage.CompletionTokens != nil {
-				u.Completion = *c.Usage.CompletionTokens
-			}
-			if c.Usage.PromptTokensDetails != nil {
-				u.CachedRead = c.Usage.PromptTokensDetails.CachedTokens
-			}
-			u.Counted = true
-			ds = append(ds, Delta{Usage: u})
-		}
-		for _, ch := range c.Choices {
-			if ch.Delta.Content != nil {
-				ds = append(ds, Delta{Kind: KText, Text: *ch.Delta.Content})
-			}
-			if ch.Delta.ReasoningContent != nil {
-				ds = append(ds, Delta{Kind: KThinking, Text: *ch.Delta.ReasoningContent})
-			}
-			for _, tc := range ch.Delta.ToolCalls {
-				d := Delta{Kind: KToolCall, ToolIndex: 0}
-				if tc.Index != nil {
-					d.ToolIndex = *tc.Index
-				}
-				if tc.ID != "" {
-					d.ToolID = tc.ID
-				}
-				if tc.Function != nil {
-					d.ToolName = tc.Function.Name
-					d.ArgsDelta = tc.Function.Arguments
-				}
-				ds = append(ds, d)
-			}
-			if ch.FinishReason != "" {
-				ds = append(ds, Delta{Finish: ch.FinishReason})
-			}
+		if ch.FinishReason != "" {
+			ds = append(ds, Delta{Finish: normFinish(ch.FinishReason)})
 		}
 	}
 	return ds, nil
 }
 
-func encodeChat(ds []Delta) ([]byte, error) {
-	var sb strings.Builder
-	for _, d := range ds {
-		switch {
-		case d.Usage != nil:
-			sb.WriteString(`data: {"choices":[],"usage":{"prompt_tokens":` + itoa(d.Usage.Prompt) + `,"completion_tokens":` + itoa(d.Usage.Completion) + `}}` + "\n\n")
-		case d.Done:
-			sb.WriteString("data: [DONE]\n\n")
-		case d.Finish != "":
-			sb.WriteString(`data: {"choices":[{"delta":{},"finish_reason":"` + d.Finish + `"}]}` + "\n\n")
-		case d.Kind == KToolCall:
-			tc := cwToolCall{Index: &d.ToolIndex, Type: "function"}
-			if d.ToolID != "" {
-				tc.ID = d.ToolID
-			}
-			tc.Function = &struct {
-				Name      string `json:"name,omitempty"`
-				Arguments string `json:"arguments,omitempty"`
-			}{Name: d.ToolName, Arguments: d.ArgsDelta}
-			b, _ := json.Marshal(cwChunk{Choices: []struct {
-				Delta        cwDelta `json:"delta"`
-				Message      *cwMsg  `json:"message,omitempty"`
-				FinishReason string  `json:"finish_reason,omitempty"`
-			}{{Delta: cwDelta{ToolCalls: []cwToolCall{tc}}}}})
-			sb.Write(b)
-			sb.WriteString("\n\n")
-		default:
-			key := "content"
-			if d.Kind == KThinking {
-				key = "reasoning_content"
-			}
-			sb.WriteString(`data: {"choices":[{"delta":{"` + key + `":"` + jsonText(d.Text) + `"}}]}` + "\n\n")
-		}
-	}
-	return []byte(sb.String()), nil
+func (d *chatStreamDecoder) Flush() []Delta { return nil }
+
+type chatStreamEncoder struct {
+	emittedAny bool
+	sentDone   bool
 }
 
-func itoa(n int) string {
-	if n == 0 {
-		return "0"
+func newChatStreamEncoder() streamEncoder { return &chatStreamEncoder{} }
+
+func (e *chatStreamEncoder) Encode(d Delta) ([]byte, error) {
+	var buf bytes.Buffer
+	writeChunk := func(ch cwChunk) error {
+		b, err := json.Marshal(ch)
+		if err != nil {
+			return err
+		}
+		e.emittedAny = true
+		buf.WriteString("data: ")
+		buf.Write(b)
+		buf.WriteString("\n\n")
+		return nil
 	}
-	var b []byte
-	for n > 0 {
-		b = append([]byte{byte('0' + n%10)}, b...)
-		n /= 10
+
+	switch {
+	case d.Done:
+		if !e.sentDone {
+			e.sentDone = true
+			buf.WriteString("data: [DONE]\n\n")
+		}
+	case d.Kind == KServerBlock && (d.Finish == "error" || d.Finish == "failed"):
+		b, err := json.Marshal(struct {
+			Error struct {
+				Message string `json:"message"`
+				Type    string `json:"type"`
+			} `json:"error"`
+		}{
+			Error: struct {
+				Message string `json:"message"`
+				Type    string `json:"type"`
+			}{Message: d.Text, Type: "server_error"},
+		})
+		if err != nil {
+			return nil, err
+		}
+		e.emittedAny = true
+		buf.WriteString("data: ")
+		buf.Write(b)
+		buf.WriteString("\n\n")
+	case d.Usage != nil:
+		ch := cwChunk{
+			Choices: []cwChoice{},
+			Usage:   buildChatUsage(*d.Usage),
+		}
+		if err := writeChunk(ch); err != nil {
+			return nil, err
+		}
+	case d.Finish != "":
+		ch := cwChunk{
+			Choices: []cwChoice{{FinishReason: chatFinishOf(d.Finish)}},
+		}
+		if err := writeChunk(ch); err != nil {
+			return nil, err
+		}
+	case d.Kind == KToolCall:
+		idx := d.ToolIndex
+		tc := cwToolCall{
+			Index:    &idx,
+			ID:       d.ToolID,
+			Type:     "function",
+			Function: &cwToolFunc{Name: d.ToolName, Arguments: d.ArgsDelta},
+		}
+		ch := cwChunk{Choices: []cwChoice{{Delta: cwDelta{ToolCalls: []cwToolCall{tc}}}}}
+		if err := writeChunk(ch); err != nil {
+			return nil, err
+		}
+	default:
+		var delta cwDelta
+		if d.Kind == KThinking {
+			t := d.Text
+			delta.ReasoningContent = &t
+		} else {
+			t := d.Text
+			delta.Content = &t
+		}
+		if err := writeChunk(cwChunk{Choices: []cwChoice{{Delta: delta}}}); err != nil {
+			return nil, err
+		}
 	}
-	return string(b)
+	return buf.Bytes(), nil
+}
+
+func (e *chatStreamEncoder) Flush() ([]byte, error) {
+	if e.emittedAny && !e.sentDone {
+		e.sentDone = true
+		return []byte("data: [DONE]\n\n"), nil
+	}
+	return nil, nil
 }

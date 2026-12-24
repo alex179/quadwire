@@ -2,10 +2,8 @@ package quadwire
 
 import "testing"
 
-// FuzzParseRoundtrip is the open-source gate on the parse surface: an
-// external consumer points garbage at Parse first. Any of the four
-// protocols must either refuse it or survive a full round trip, and the
-// sniffer must never panic on bytes that never passed a parse.
+// FuzzParseRoundtrip verifies that Parse/Build/Sniff across all four
+// protocols never panic on arbitrary input and preserve round-trip invariants.
 func FuzzParseRoundtrip(f *testing.F) {
 	f.Add([]byte(chatToolWire))
 	f.Add([]byte(`{"model":"m","max_tokens":64,"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":[{"type":"thinking","thinking":"t","signature":""},{"type":"tool_use","id":"c1","name":"w","input":{"a":1}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"c1","content":"31C"}]}]}`))
@@ -20,7 +18,7 @@ func FuzzParseRoundtrip(f *testing.F) {
 		for _, proto := range []string{PChat, PAnthropic, PGemini, PResponses} {
 			req, err := Parse(proto, data)
 			if err != nil {
-				continue // refused is a valid answer to garbage
+				continue
 			}
 			out, err := Build(proto, req)
 			if err != nil {
@@ -31,7 +29,7 @@ func FuzzParseRoundtrip(f *testing.F) {
 			}
 		}
 		for _, proto := range []string{PChat, PAnthropic, PGemini, PResponses} {
-			_ = Sniff(proto, data) // never panic on bytes
+			_ = Sniff(proto, data)
 		}
 	})
 }

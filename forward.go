@@ -3,41 +3,60 @@ package quadwire
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
+	"net/url"
+	"strconv"
+	"sync"
 	"time"
 )
 
-// ---------------------------------------------------------------------------
-// The request path (gateway.go, observed in goroutine 70546)
-//
-//	Handler chain (observed order, two independent stacks agree):
-//	  routingUntold        unrouted.go:74
-//	  readOnlyGuard        readonly_until.go:53
-//	  keySurfaceGuard      key_surface.go:183
-//	  withCaller           remote_magpie.go:202
-//	  keptBodyRequests     remote_dict.go:709
-//	  keyLimited           key_limit.go:54
-//	  remoteHeld           remote_magpie.go:131
-//	  agentHeld            agent_accounts.go:45
-//	  keySessions          session_cap.go:287
-//	  keySlots             key_slots.go:121
-//	  routes.handle        gateway.go:3405 -> serveAgent middleware.go:99
-//	  serve                gateway.go:6240   (104 KB monolith)
-//	  attempt              gateway.go:8457
-//	  passthrough          gateway.go:10039  (same-protocol: bytes copy)
-//	  forward              gateway.go:8636 -> forwardOnce :9248
-//	  Provider.Do          plugins.go:1345 -> Provider.do :1371
-//	  transport x7 + v4Retry -> http.Transport.getConn
-//
-// One goroutine per request carries all of it: the guards, the plan, the
-// tries, the copy, the collect. The concurrency is in what the goroutine
-// waits on (slots, rpm, stalls, sockets), not in extra goroutines — except
-// the socket reader and the fact writer.
-// ---------------------------------------------------------------------------
+// The request path: guard chain -> route -> serve -> attempt -> passthrough/translate.
 
-// handler composes the observed guard order. Each guard is a plain
-// middleware; keySlots and keySessions are the concurrency ones.
+var copyBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 32*1024)
+		return &b
+	},
+}
+
+const maxWholeRespBytes int64 = 32 << 20
+
+type clientError struct{ err error }
+
+func (e *clientError) Error() string { return e.err.Error() }
+func (e *clientError) Unwrap() error { return e.err }
+
+func writeJSONError(w http.ResponseWriter, status int, errType, msg string) {
+	b, _ := json.Marshal(struct {
+		Error struct {
+			Message string `json:"message"`
+			Type    string `json:"type"`
+		} `json:"error"`
+	}{
+		Error: struct {
+			Message string `json:"message"`
+			Type    string `json:"type"`
+		}{Message: msg, Type: errType},
+	})
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_, _ = w.Write(b)
+}
+
+func requestKey(r *http.Request) string {
+	if k := r.Header.Get("Authorization"); k != "" {
+		return k
+	}
+	if k := r.Header.Get("x-api-key"); k != "" {
+		return k
+	}
+	return r.Header.Get("x-goog-api-key")
+}
+
+// handler composes the guard chain around the endpoint.
 func (g *Gateway) handler(next http.HandlerFunc) http.Handler {
 	guards := []func(*routeMux, http.Handler) http.Handler{
 		g.routingUntold, g.readOnlyGuard, g.keySurfaceGuard,
@@ -45,7 +64,7 @@ func (g *Gateway) handler(next http.HandlerFunc) http.Handler {
 		g.remoteHeld, g.agentHeld,
 		g.keySessions, g.keySlots,
 	}
-	var h http.Handler = http.HandlerFunc(next)
+	var h http.Handler = next
 	mux := &routeMux{}
 	for i := len(guards) - 1; i >= 0; i-- {
 		h = guards[i](mux, h)
@@ -57,25 +76,21 @@ type routeMux struct{}
 
 func (m *routeMux) Handler(*http.Request) (any, string) { return nil, "" }
 
-// guard stubs: the two concurrency gates are real (lanes.go); the rest are
-// order placeholders matching the observed stack.
-func (g *Gateway) routingUntold(mux *routeMux, n http.Handler) http.Handler   { return n }
-func (g *Gateway) readOnlyGuard(mux *routeMux, n http.Handler) http.Handler   { return n }
-func (g *Gateway) keySurfaceGuard(mux *routeMux, n http.Handler) http.Handler { return n }
-func (g *Gateway) withCaller(mux *routeMux, n http.Handler) http.Handler      { return n }
-func (g *Gateway) keptBodyRequests(mux *routeMux, n http.Handler) http.Handler {
-	return n
-}
-func (g *Gateway) keyLimited(mux *routeMux, n http.Handler) http.Handler { return n }
-func (g *Gateway) remoteHeld(mux *routeMux, n http.Handler) http.Handler { return n }
-func (g *Gateway) agentHeld(mux *routeMux, n http.Handler) http.Handler  { return n }
+func (g *Gateway) routingUntold(mux *routeMux, n http.Handler) http.Handler    { return n }
+func (g *Gateway) readOnlyGuard(mux *routeMux, n http.Handler) http.Handler    { return n }
+func (g *Gateway) keySurfaceGuard(mux *routeMux, n http.Handler) http.Handler  { return n }
+func (g *Gateway) withCaller(mux *routeMux, n http.Handler) http.Handler       { return n }
+func (g *Gateway) keptBodyRequests(mux *routeMux, n http.Handler) http.Handler { return n }
+func (g *Gateway) keyLimited(mux *routeMux, n http.Handler) http.Handler       { return n }
+func (g *Gateway) remoteHeld(mux *routeMux, n http.Handler) http.Handler       { return n }
+func (g *Gateway) agentHeld(mux *routeMux, n http.Handler) http.Handler        { return n }
 
 func (g *Gateway) keySessions(mux *routeMux, n http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		key := r.Header.Get("Authorization")
+		key := requestKey(r)
 		release, ok := g.sessions.enter(key, r.URL.Query().Get("session") != "")
 		if !ok {
-			http.Error(w, `{"error":{"message":"session limit","type":"rate_limit_error"}}`, http.StatusTooManyRequests)
+			writeJSONError(w, http.StatusTooManyRequests, "rate_limit_error", "session limit reached")
 			return
 		}
 		defer release()
@@ -85,150 +100,279 @@ func (g *Gateway) keySessions(mux *routeMux, n http.Handler) http.Handler {
 
 func (g *Gateway) keySlots(mux *routeMux, n http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		key := r.Header.Get("Authorization")
+		key := requestKey(r)
 		release, ok := g.slots.acquire(r.Context(), key)
 		if !ok {
-			http.Error(w, `{"error":{"message":"no slot","type":"rate_limit_error"}}`, http.StatusTooManyRequests)
+			writeJSONError(w, http.StatusTooManyRequests, "rate_limit_error", "concurrency limit reached")
 			return
 		}
-		defer release() // held until the handler returns: a stream's to its end
+		defer release() // held until the handler returns: a stream to its end
 		n.ServeHTTP(w, r)
 	})
 }
-
-// ---------------------------------------------------------------------------
-// serve -> attempt -> passthrough/forward
-// ---------------------------------------------------------------------------
 
 type attempt struct {
 	provider    string
 	model       string
 	proto       string
 	try         int
-	queued      time.Duration // what the slot wait cost (Try.Queued)
-	ClientProto string        // the protocol the client spoke; empty = same as proto
+	queued      time.Duration
+	ClientProto string
+	path        string
+	rawQuery    string
+	headers     http.Header
+}
+
+func upstreamURL(base, proto, clientPath, rawQuery, model string, stream bool) string {
+	switch proto {
+	case PChat:
+		return base + "/v1/chat/completions"
+	case PAnthropic:
+		return base + "/v1/messages"
+	case PResponses:
+		return base + "/v1/responses"
+	case PGemini:
+		if ProtoOfPath(clientPath) == PGemini {
+			u := base + clientPath
+			if rawQuery != "" {
+				u += "?" + rawQuery
+			}
+			return u
+		}
+		if model == "" {
+			model = "gemini"
+		}
+		suffix := ":generateContent"
+		if stream {
+			suffix = ":streamGenerateContent?alt=sse"
+		}
+		return base + "/v1beta/models/" + url.PathEscape(model) + suffix
+	default:
+		if clientPath != "" {
+			u := base + clientPath
+			if rawQuery != "" {
+				u += "?" + rawQuery
+			}
+			return u
+		}
+		return base + "/v1/chat/completions"
+	}
 }
 
 func (g *Gateway) serve(w http.ResponseWriter, r *http.Request, body []byte) {
-	// plan: keyFit fallback.go:588 + model/session affinity. Reference:
-	// one candidate; magpie's loop refuses before the first byte and hands
-	// the next candidate over ("refused: handed to the next candidate").
-	cand := attempt{provider: "koranxz", model: "Qwen4-35B-A3B-BF16", proto: g.upstreamProto, ClientProto: ProtoOfPath(r.URL.Path)}
-	for range 3 { // serve's tries: a refusal before the first byte is the
-		// next candidate's problem; after the first byte it is this
-		// stream's truth
-		res, err := g.attempt(r.Context(), w, cand, body)
-		if err == nil && res.StatusCode < 400 {
+	clientProto := ProtoOfPath(r.URL.Path)
+	var meta struct {
+		Model string `json:"model"`
+	}
+	_ = json.Unmarshal(body, &meta)
+	model := meta.Model
+	if model == "" && clientProto == PGemini {
+		model = modelFromGeminiPath(r.URL.Path)
+	}
+	provider := g.provider
+	if provider == "" {
+		provider = "upstream"
+	}
+	cand := attempt{
+		provider:    provider,
+		model:       model,
+		proto:       g.upstreamProto,
+		ClientProto: clientProto,
+		path:        r.URL.Path,
+		rawQuery:    r.URL.RawQuery,
+		headers:     r.Header,
+	}
+
+	var lastRes *http.Response
+	var lastErrBody []byte
+	var lastErr error
+	var wrote bool
+
+	for range 3 {
+		lastRes, lastErrBody, wrote, lastErr = g.attemptOnce(r.Context(), w, cand, body)
+		if wrote {
+			return
+		}
+		if lastErr != nil {
+			var ce *clientError
+			var rr *rpmRefused
+			if errors.As(lastErr, &ce) || errors.As(lastErr, &rr) || r.Context().Err() != nil {
+				break
+			}
+		} else if lastRes != nil && lastRes.StatusCode < 500 && lastRes.StatusCode != http.StatusTooManyRequests {
 			break
 		}
 		cand.try++
-		if cand.try >= 3 {
-			break
+	}
+
+	if lastErr != nil {
+		var ce *clientError
+		var rr *rpmRefused
+		switch {
+		case errors.As(lastErr, &ce):
+			writeJSONError(w, http.StatusBadRequest, "invalid_request_error", ce.Error())
+		case errors.As(lastErr, &rr):
+			secs := int(rr.RetryAfter().Seconds())
+			if secs < 1 {
+				secs = 1
+			}
+			w.Header().Set("Retry-After", strconv.Itoa(secs))
+			writeJSONError(w, http.StatusTooManyRequests, "rate_limit_error", rr.Error())
+		default:
+			writeJSONError(w, http.StatusBadGateway, "upstream_error", lastErr.Error())
 		}
+		return
+	}
+	if lastRes != nil {
+		if ct := lastRes.Header.Get("Content-Type"); ct != "" {
+			w.Header().Set("Content-Type", ct)
+		} else {
+			w.Header().Set("Content-Type", "application/json")
+		}
+		w.WriteHeader(lastRes.StatusCode)
+		_, _ = w.Write(lastErrBody)
 	}
 }
 
-// attempt is one try: slot (inside the try for lazy routes), rpm room,
-// then either the passthrough copy or a translated forward.
 func (g *Gateway) attempt(ctx context.Context, w io.Writer, a attempt, body []byte) (*http.Response, error) {
-	post := func(b []byte) (*http.Response, error) {
-		req, _ := http.NewRequestWithContext(ctx, http.MethodPost,
-			g.base+"/v1/chat/completions", mustBody(b))
-		req.Header.Set("Content-Type", "application/json")
-		return g.transport().RoundTrip(req)
-	}
+	res, _, _, err := g.attemptOnce(ctx, w, a, body)
+	return res, err
+}
 
-	// Same protocol on both sides: the reply is the client's, bytes for
-	// bytes, and the sniffer reads usage out of the very bytes it copies
-	// (magpie gateway.go:10039 passthrough).
-	if a.ClientProto == "" || a.ClientProto == a.proto {
-		res, err := post(body)
+func (g *Gateway) attemptOnce(ctx context.Context, w io.Writer, a attempt, body []byte) (*http.Response, []byte, bool, error) {
+	post := func(targetURL string, b []byte) (*http.Response, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(b))
 		if err != nil {
 			return nil, err
 		}
-		if res.StatusCode == http.StatusOK {
-			var tee bytes.Buffer
-			copyWithFlush(io.MultiWriter(w, &tee), res.Body)
-			g.record(a, true, Sniff(a.proto, tee.Bytes()))
+		req.Header.Set("Content-Type", "application/json")
+		for _, hdr := range []string{"Authorization", "x-api-key", "anthropic-version", "x-goog-api-key", "X-Quadwire-Who"} {
+			if v := a.headers.Get(hdr); v != "" {
+				req.Header.Set(hdr, v)
+			}
 		}
-		return res, err
+		if g.upstreamAPIKey != "" {
+			switch a.proto {
+			case PAnthropic:
+				req.Header.Set("x-api-key", g.upstreamAPIKey)
+			case PGemini:
+				req.Header.Set("x-goog-api-key", g.upstreamAPIKey)
+			default:
+				req.Header.Set("Authorization", "Bearer "+g.upstreamAPIKey)
+			}
+		}
+		if a.proto == PAnthropic && req.Header.Get("anthropic-version") == "" {
+			req.Header.Set("anthropic-version", "2023-06-01")
+		}
+		if req.Header.Get("X-Quadwire-Who") == "" && a.provider != "" {
+			req.Header.Set("X-Quadwire-Who", a.provider)
+		}
+		return g.transport().RoundTrip(req)
 	}
 
-	// Translated: parse the client's wire into the IR, build the
-	// candidate's wire, forward, decode the upstream stream back into IR
-	// deltas, encode them onto the client's wire. magpie does this inside
-	// serve's monolith; the seam is the IR.
+	// Same protocol on both sides: passthrough copy + incremental usage sniff.
+	if a.ClientProto == "" || a.ClientProto == a.proto {
+		targetURL := upstreamURL(g.base, a.proto, a.path, a.rawQuery, a.model, false)
+		res, err := post(targetURL, body)
+		if err != nil {
+			return nil, nil, false, err
+		}
+		defer res.Body.Close()
+		if res.StatusCode >= 400 {
+			errBody, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
+			return res, errBody, false, nil
+		}
+		if rw, ok := w.(http.ResponseWriter); ok {
+			if ct := res.Header.Get("Content-Type"); ct != "" {
+				rw.Header().Set("Content-Type", ct)
+			}
+			if res.StatusCode != http.StatusOK {
+				rw.WriteHeader(res.StatusCode)
+			}
+		}
+		sniffer := newUsageSniffer(a.proto)
+		copyWithFlush(io.MultiWriter(w, sniffer), res.Body)
+		u := sniffer.Finish()
+		g.record(a, sniffer.sawSSE, u)
+		return res, nil, true, nil
+	}
+
+	// Translated path: parse -> IR -> build, then incremental stream or whole reply.
 	req, err := Parse(a.ClientProto, body)
 	if err != nil {
-		return nil, err
+		return nil, nil, false, &clientError{err: err}
+	}
+	if a.ClientProto == PGemini && isGeminiStreamPath(a.path) {
+		req.Stream = true
+	}
+	if req.Model == "" && a.model != "" {
+		req.Model = a.model
 	}
 	up, err := Build(a.proto, req)
 	if err != nil {
-		return nil, err
+		return nil, nil, false, &clientError{err: err}
 	}
-	res, err := post(up)
+	targetURL := upstreamURL(g.base, a.proto, a.path, a.rawQuery, req.Model, req.Stream)
+	res, err := post(targetURL, up)
 	if err != nil {
-		return nil, err
+		return nil, nil, false, err
 	}
-	if res.StatusCode != http.StatusOK {
-		return res, nil
+	defer res.Body.Close()
+	if res.StatusCode >= 400 {
+		errBody, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
+		return res, errBody, false, nil
 	}
-	upBytes, _ := io.ReadAll(res.Body)
-	res.Body.Close()
 	if req.Stream {
-		ds, derr := DecodeStream(a.proto, upBytes)
-		if derr != nil {
-			return res, derr
-		}
-		out, _ := EncodeStream(a.ClientProto, ds)
-		w.Write(out)
-		for _, d := range ds {
-			if d.Usage != nil {
-				g.record(a, true, d.Usage)
-				break
+		if rw, ok := w.(http.ResponseWriter); ok {
+			rw.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+			rw.Header().Set("Cache-Control", "no-cache")
+			if res.StatusCode != http.StatusOK {
+				rw.WriteHeader(res.StatusCode)
 			}
 		}
-	} else {
-		resp, derr := DecodeWhole(a.proto, upBytes)
+		u, derr := TranslateStream(a.proto, a.ClientProto, res.Body, w)
 		if derr != nil {
-			return res, derr
+			return res, nil, true, derr
 		}
-		out, _ := EncodeWhole(a.ClientProto, resp)
-		w.Write(out)
-		if resp.Usage.Counted {
-			g.record(a, false, &resp.Usage)
+		g.record(a, true, u)
+		return res, nil, true, nil
+	}
+
+	upBytes, rerr := io.ReadAll(io.LimitReader(res.Body, maxWholeRespBytes))
+	if rerr != nil {
+		return res, nil, false, rerr
+	}
+	resp, derr := DecodeWhole(a.proto, upBytes)
+	if derr != nil {
+		return res, nil, false, derr
+	}
+	out, eerr := EncodeWhole(a.ClientProto, resp)
+	if eerr != nil {
+		return res, nil, false, eerr
+	}
+	if rw, ok := w.(http.ResponseWriter); ok {
+		rw.Header().Set("Content-Type", "application/json")
+		if res.StatusCode != http.StatusOK {
+			rw.WriteHeader(res.StatusCode)
 		}
 	}
-	return res, nil
-}
-
-func mustBody(b []byte) io.Reader { return &nopBody{b: b} }
-
-type nopBody struct {
-	b []byte
-	i int
-}
-
-func (n *nopBody) Read(p []byte) (int, error) {
-	if n.i >= len(n.b) {
-		return 0, io.EOF
+	_, _ = w.Write(out)
+	if resp.Usage.Counted {
+		g.record(a, false, &resp.Usage)
 	}
-	c := copy(p, n.b[n.i:])
-	n.i += c
-	return c, nil
+	return res, nil, true, nil
 }
 
-// copyWithFlush is the passthrough copy: each chunk out is flushed, so a
-// stream's first byte reaches the client while the upstream is still
-// generating (observed: SSE chunks with : keep-alive comments riding
-// through untouched).
+// copyWithFlush streams chunks from up to w, flushing after each read.
 func copyWithFlush(w io.Writer, up io.Reader) {
-	buf := make([]byte, 32*1024)
+	bp := copyBufPool.Get().(*[]byte)
+	defer copyBufPool.Put(bp)
+	buf := *bp
 	fl, _ := w.(http.Flusher)
 	for {
 		n, err := up.Read(buf)
 		if n > 0 {
-			w.Write(buf[:n])
+			_, _ = w.Write(buf[:n])
 			if fl != nil {
 				fl.Flush()
 			}

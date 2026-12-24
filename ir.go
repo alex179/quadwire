@@ -1,13 +1,13 @@
 package quadwire
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"strings"
+)
 
-// The IR: four wire protocols, one middle. magpie's ir.go:51 Part /
-// ir.go:218 Request / ir.go:692 Usage are the full form (ten Kind, TTL
-// family, SignedBy/SealedBy, wire-evidence bools); this is the same shape
-// with the quirk layer left out, which is the point: parse into the IR,
-// render out of it, and a protocol is a parse + a build + a stream + a
-// terminal rule.
+// The IR: four wire protocols, one middle representation. Every protocol
+// parses into the IR and renders out of it; each protocol is a parse, a
+// build, a stream decoder/encoder, and a whole-reply decoder/encoder.
 
 // Kind is an IR part kind.
 type Kind int
@@ -30,15 +30,16 @@ type ToolCall struct {
 	Arguments string // raw JSON
 }
 
-// ToolResult is a tool answer: the call id and its content.
+// ToolResult is a tool answer: the call id, optional function name, and content.
 type ToolResult struct {
 	ID      string
+	Name    string
 	Content string
 }
 
 // Part is one piece of a message: text, thought, tool call, tool
-// result, image or an opaque sealed block. Signature/SignedBy record who
-// signed a thinking Part; Sealed/SealedBy an opaque replay.
+// result, image, or an opaque sealed block. Signature/SignedBy record who
+// signed a thinking Part; Sealed/SealedBy record an opaque replay block.
 type Part struct {
 	Kind      Kind
 	Text      string
@@ -98,8 +99,6 @@ type Request struct {
 
 // Delta is one stream step: a decoded wire frame reduced to what the IR
 // keeps, so any decoder can feed any encoder.
-// Delta is one stream step: a decoded wire frame reduced to what the
-// IR keeps, so any decoder can feed any encoder.
 type Delta struct {
 	Kind      Kind
 	Text      string
@@ -113,15 +112,15 @@ type Delta struct {
 }
 
 // Usage is the union of the four protocols' usage fields with the
-// wire-evidence bools magpie's ir.go:692 carries: usage out of a stream
-// is evidence, not arithmetic.
+// wire-evidence fields indicating source protocol and whether usage was
+// counted from the wire.
 type Usage struct {
 	Prompt      int
 	Completion  int
 	CachedRead  int
 	CachedWrite int
 	Reasoning   int
-	Protocol    string // source wire, magpie ir.go:692 wire-evidence
+	Protocol    string
 	Served      string
 	Counted     bool
 }
@@ -152,12 +151,25 @@ func ProtoOfPath(p string) string {
 		return PAnthropic
 	case p == "/v1/responses":
 		return PResponses
-	case len(p) > 16 && p[:8] == "/v1beta/" && (endsWith(p, ":generateContent") || endsWith(p, ":streamGenerateContent")):
+	case (strings.HasPrefix(p, "/v1beta/") || strings.HasPrefix(p, "/v1/")) &&
+		(strings.HasSuffix(p, ":generateContent") || strings.HasSuffix(p, ":streamGenerateContent")):
 		return PGemini
 	}
 	return ""
 }
 
-func endsWith(s, suf string) bool {
-	return len(s) >= len(suf) && s[len(s)-len(suf):] == suf
+func isGeminiStreamPath(p string) bool {
+	return strings.HasSuffix(p, ":streamGenerateContent")
+}
+
+func modelFromGeminiPath(p string) string {
+	idx := strings.Index(p, "/models/")
+	if idx < 0 {
+		return ""
+	}
+	rest := p[idx+len("/models/"):]
+	if colon := strings.IndexByte(rest, ':'); colon >= 0 {
+		return rest[:colon]
+	}
+	return rest
 }

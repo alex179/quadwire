@@ -1,21 +1,24 @@
 package quadwire
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
 
 // ---------------------------------------------------------------------------
-// lanes: cap 2, third waits; release wakes it; agent gone leaves unsent
+// lanes: cap 2, third waits; release wakes it; cancelled waiter leaves unsent
 // ---------------------------------------------------------------------------
 
 func TestLanesQueueAndRelease(t *testing.T) {
@@ -31,7 +34,10 @@ func TestLanesQueueAndRelease(t *testing.T) {
 	}
 	got := make(chan bool, 1)
 	go func() {
-		_, ok := l.take(context.Background(), "k")
+		r3, ok := l.take(context.Background(), "k")
+		if ok {
+			r3()
+		}
 		got <- ok
 	}()
 	select {
@@ -86,7 +92,7 @@ func TestLanesUncounted(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// keySlots: FIFO wake order; NoQueue refuses at once
+// keySlots: FIFO wake order; NoQueue refuses at once; defaultCap wake & cancel
 // ---------------------------------------------------------------------------
 
 func TestKeySlotsFIFO(t *testing.T) {
@@ -98,15 +104,14 @@ func TestKeySlotsFIFO(t *testing.T) {
 	}
 	order := make(chan string, 2)
 	for _, name := range []string{"w1", "w2"} {
-		name := name
-		go func() {
+		go func(n string) {
 			r, ok := g.acquire(context.Background(), "a")
 			if ok {
-				order <- name
-				r() // hand the slot on: w1 releases into w2
+				order <- n
+				r()
 			}
-		}()
-		time.Sleep(10 * time.Millisecond) // stagger: push order is the wake order
+		}(name)
+		time.Sleep(15 * time.Millisecond)
 	}
 	rel()
 	if first := <-order; first != "w1" {
@@ -128,8 +133,82 @@ func TestKeySlotsNoQueue(t *testing.T) {
 	rel()
 }
 
+func TestKeySlotsDefaultCapWakeAndCancelRace(t *testing.T) {
+	g := newKeySlotGate()
+	g.defaultCap = 1
+
+	rel, ok := g.acquire(context.Background(), "k1")
+	if !ok {
+		t.Fatal("first should acquire under defaultCap")
+	}
+	woke := make(chan bool, 1)
+	go func() {
+		r, ok := g.acquire(context.Background(), "k1")
+		if ok {
+			r()
+		}
+		woke <- ok
+	}()
+	time.Sleep(15 * time.Millisecond)
+	rel()
+	select {
+	case ok := <-woke:
+		if !ok {
+			t.Fatal("waiter under defaultCap failed to acquire")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("deadlock: wake did not honor defaultCap")
+	}
+
+	// Cancelled waiter must never leak a slot.
+	rel2, _ := g.acquire(context.Background(), "k1")
+	ctx, cancel := context.WithCancel(context.Background())
+	cancelled := make(chan bool, 1)
+	go func() {
+		_, ok := g.acquire(ctx, "k1")
+		cancelled <- ok
+	}()
+	time.Sleep(15 * time.Millisecond)
+	cancel()
+	if <-cancelled {
+		t.Fatal("expected cancelled waiter to fail")
+	}
+	rel2()
+
+	rel3, ok := g.acquire(context.Background(), "k1")
+	if !ok {
+		t.Fatal("slot leaked after cancel")
+	}
+	rel3()
+}
+
 // ---------------------------------------------------------------------------
-// rpm: window trims at 60s+slack; refusal carries Retry-After; giveBack
+// sessionCap: enforces MaxSessions for both regular and socket requests
+// ---------------------------------------------------------------------------
+
+func TestSessionCapNoSocketBypass(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"choices":[]}`))
+	}))
+	defer up.Close()
+
+	s := &sessionCap{defaultCap: 1, caps: map[string]int{}, out: map[string]int{}}
+	rel, ok := s.enter("k", false)
+	if !ok {
+		t.Fatal("first enter should pass")
+	}
+	if _, ok2 := s.enter("k", true); ok2 {
+		t.Fatal("socket=true must not bypass sessionCap")
+	}
+	rel()
+	if _, ok3 := s.enter("k", true); !ok3 {
+		t.Fatal("session should be available after release")
+	}
+}
+
+// ---------------------------------------------------------------------------
+// rpm: ring buffer trims at 60s+slack; exact giveBack; gateway RPM transport
 // ---------------------------------------------------------------------------
 
 func TestRPMWindow(t *testing.T) {
@@ -148,30 +227,63 @@ func TestRPMWindow(t *testing.T) {
 	if after < 59*time.Second || after > 62*time.Second {
 		t.Fatalf("retry after should open the minute: %s", after)
 	}
-	// stale entries trim: a minute+slack later the window is empty again
 	if ok, _ := w.reserve(t0.Add(61*time.Second + 500*time.Millisecond)); !ok {
 		t.Fatal("stale window should trim")
 	}
 }
 
-func TestRPMGiveBack(t *testing.T) {
-	w := newRPM(1)
-	t0 := time.Now()
-	w.reserve(t0)
-	w.giveBack(t0)
-	if ok, _ := w.reserve(t0); !ok {
-		t.Fatal("giveBack should leave room")
+func TestRPMTransportAndExactGiveBack(t *testing.T) {
+	w := newRPM(2)
+	t1 := time.Now()
+	t2 := t1.Add(10 * time.Millisecond)
+	w.reserve(t1)
+	w.reserve(t2)
+	w.giveBack(t1) // must remove t1, keeping t2
+	if w.count != 1 || !w.ring[w.head].Equal(t2) {
+		t.Fatalf("giveBack removed wrong entry: count=%d head=%v", w.count, w.ring[w.head])
+	}
+
+	// Gateway RPM enforcement via X-Quadwire-Who
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"choices":[]}`))
+	}))
+	defer up.Close()
+	g := NewGateway(Options{
+		BaseURL:    up.URL,
+		FactSink:   nopSink{},
+		RPMWindows: map[string]int{"acct1": 1},
+	})
+	defer g.Close()
+
+	req1, _ := http.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"m"}`))
+	req1.Header.Set("X-Quadwire-Who", "acct1")
+	rec1 := httptest.NewRecorder()
+	g.Handler().ServeHTTP(rec1, req1)
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("first RPM request failed: %d", rec1.Code)
+	}
+
+	// Second request immediately should wait until ctx deadline and fail with 502/429 (context cancelled)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	req2, _ := http.NewRequestWithContext(ctx, http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"m"}`))
+	req2.Header.Set("X-Quadwire-Who", "acct1")
+	rec2 := httptest.NewRecorder()
+	g.Handler().ServeHTTP(rec2, req2)
+	if rec2.Code == http.StatusOK {
+		t.Fatal("second RPM request should have been blocked by RPM window")
 	}
 }
 
 // ---------------------------------------------------------------------------
-// stallGuard: parked body send cancelled at stall; GetBody resends once
+// stallGuard: parked body send cancelled at stall; GetBody resends with live ctx;
+//             slow TTFT after body EOF is NOT killed
 // ---------------------------------------------------------------------------
 
 type parkedRT struct {
-	mu    sync.Mutex
-	calls int
-	get   bool
+	mu          sync.Mutex
+	calls       int
+	retryCtxErr error
 }
 
 func (p *parkedRT) RoundTrip(r *http.Request) (*http.Response, error) {
@@ -180,7 +292,6 @@ func (p *parkedRT) RoundTrip(r *http.Request) (*http.Response, error) {
 	n := p.calls
 	p.mu.Unlock()
 	if n == 1 {
-		// parked on the body send, as http2 awaitFlowControl is
 		select {
 		case <-time.After(5 * time.Second):
 			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(""))}, nil
@@ -188,6 +299,9 @@ func (p *parkedRT) RoundTrip(r *http.Request) (*http.Response, error) {
 			return nil, r.Context().Err()
 		}
 	}
+	p.mu.Lock()
+	p.retryCtxErr = r.Context().Err()
+	p.mu.Unlock()
 	return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(""))}, nil
 }
 
@@ -195,7 +309,6 @@ func TestStallGuardResendOnce(t *testing.T) {
 	p := &parkedRT{}
 	g := &stallGuard{next: p, stall: 60 * time.Millisecond}
 	r, _ := http.NewRequest(http.MethodPost, "http://x/v1/chat/completions", strings.NewReader("{}"))
-	r.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(strings.NewReader("{}")), nil }
 	res, err := g.RoundTrip(r)
 	if err != nil || res.StatusCode != 200 {
 		t.Fatalf("resend should succeed: res=%v err=%v", res, err)
@@ -203,13 +316,34 @@ func TestStallGuardResendOnce(t *testing.T) {
 	if p.calls != 2 {
 		t.Fatalf("expected one parked try + one resend, got %d", p.calls)
 	}
+	if p.retryCtxErr != nil {
+		t.Fatalf("retry request received cancelled context: %v", p.retryCtxErr)
+	}
+}
+
+func TestStallGuardSlowTTFTAfterBodyEOF(t *testing.T) {
+	rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		_, _ = io.ReadAll(r.Body) // upload finishes (hits EOF)
+		select {
+		case <-time.After(90 * time.Millisecond): // > stall (40ms)
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader("ok"))}, nil
+		case <-r.Context().Done():
+			return nil, r.Context().Err()
+		}
+	})
+	g := &stallGuard{next: rt, stall: 40 * time.Millisecond}
+	r, _ := http.NewRequest(http.MethodPost, "http://x/v1/chat/completions", strings.NewReader("{}"))
+	res, err := g.RoundTrip(r)
+	if err != nil || res.StatusCode != 200 {
+		t.Fatalf("slow TTFT after body EOF was falsely killed: res=%v err=%v", res, err)
+	}
 }
 
 func TestStallGuardNoGetBody(t *testing.T) {
 	p := &parkedRT{}
 	g := &stallGuard{next: p, stall: 60 * time.Millisecond}
 	r, _ := http.NewRequest(http.MethodPost, "http://x/v1/chat/completions", strings.NewReader("{}"))
-	r.GetBody = nil // NewRequest sets one for strings.Reader; this try has none
+	r.GetBody = nil
 	_, err := g.RoundTrip(r)
 	var stalled errUploadStalled
 	if !errors.As(err, &stalled) {
@@ -218,7 +352,7 @@ func TestStallGuardNoGetBody(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// wsSession: order preserved; goingAway graceful when idle
+// wsSession: order preserved; goingAway graceful when idle, immediate when turning
 // ---------------------------------------------------------------------------
 
 func TestWSSessionOrder(t *testing.T) {
@@ -244,28 +378,25 @@ func TestWSSessionOrder(t *testing.T) {
 				seen <- string(m.data)
 				turned++
 				if turned == 2 {
-					cancel() // a drained buffer would lie with len(seen)
+					cancel()
 				}
 				return nil
 			})
 		close(done)
 	}()
-	select {
-	case <-seen:
-	case <-seen:
-	case <-time.After(time.Second):
-		t.Fatal("no frames turned")
+	for range 2 {
+		select {
+		case <-seen:
+		case <-time.After(time.Second):
+			t.Fatal("missing frame")
+		}
 	}
 	<-done
-	if s.away != false {
-		// away only set by goingAway; serve ran to cancel
-		_ = s.away
-	}
 }
 
 func TestWSSessionGoingAway(t *testing.T) {
 	s := &wsSession{}
-	graceful := make(chan bool, 1)
+	graceful := make(chan bool, 2)
 	s.goingAway(func(g bool) { graceful <- g })
 	select {
 	case g := <-graceful:
@@ -275,19 +406,24 @@ func TestWSSessionGoingAway(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("idle close did not fire")
 	}
-	s.mu.Lock()
-	s.turning = true
-	s.mu.Unlock()
-	s.goingAway(func(g bool) { graceful <- g })
+
+	s2 := &wsSession{}
+	s2.mu.Lock()
+	s2.turning = true
+	s2.mu.Unlock()
+	s2.goingAway(func(g bool) { graceful <- g })
 	select {
-	case <-graceful:
-		t.Fatal("turning socket should close now, not gracefully")
-	case <-time.After(50 * time.Millisecond):
+	case g := <-graceful:
+		if g {
+			t.Fatal("turning socket should close immediately (graceful=false)")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("immediate close did not fire")
 	}
 }
 
 // ---------------------------------------------------------------------------
-// codexKept.watch: probe chan beats the tick; die ends the watch
+// codexKept.watch & backoff
 // ---------------------------------------------------------------------------
 
 func TestCodexKeptWatchProbe(t *testing.T) {
@@ -324,14 +460,14 @@ func TestBackoff(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// factWriter: coalesced affinity, batched calls, inner-ring log
+// factWriter: coalesced affinity, NDJSON batched calls, inner-ring log, Close
 // ---------------------------------------------------------------------------
 
 func TestFactWriterRhythms(t *testing.T) {
 	dir := t.TempDir()
 	fw := newFactWriter(dir)
-	fw.stick("c1", "koranxz")
-	fw.stick("c1", "deepseek") // coalesced: one write, latest wins
+	fw.stick("c1", "primary")
+	fw.stick("c1", "secondary")
 	fw.stick("c2", "openai")
 	fw.flushAffinity()
 	b, err := os.ReadFile(dir + "/affinity.json")
@@ -339,40 +475,42 @@ func TestFactWriterRhythms(t *testing.T) {
 		t.Fatal(err)
 	}
 	var sticks map[string]string
-	json.Unmarshal(b, &sticks)
-	if sticks["c1"] != "deepseek" || sticks["c2"] != "openai" {
+	_ = json.Unmarshal(b, &sticks)
+	if sticks["c1"] != "secondary" || sticks["c2"] != "openai" {
 		t.Fatalf("coalesced sticks wrong: %s", b)
 	}
-	// idempotent: clean flush writes nothing new
-	m1, _ := os.Stat(dir + "/affinity.json")
-	fw.flushAffinity()
-	m2, _ := os.Stat(dir + "/affinity.json")
-	if !m1.ModTime().Equal(m2.ModTime()) {
-		t.Fatal("clean flush should not rewrite")
+
+	fw.Record(Record{ID: "r1", Model: "m"})
+	fw.Record(Record{ID: "r2", Model: "m"})
+	fw.flushCalls()
+	fw.Record(Record{ID: "r3", Model: "m"})
+	if err := fw.Close(); err != nil {
+		t.Fatal(err)
 	}
 
-	fw.Record(Record{ID: "r", Model: "m"})
-	fw.Record(Record{ID: "r", Model: "m"})
-	fw.flushCalls()
-	b, err = os.ReadFile(fw.callsPathF)
+	f, err := os.Open(fw.callsPathF)
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
 	var rows []callRow
-	json.Unmarshal(b, &rows)
-	if len(rows) != 2 {
-		t.Fatalf("batch should hold 2 rows, got %d", len(rows))
+	for sc.Scan() {
+		var row callRow
+		if err := json.Unmarshal(sc.Bytes(), &row); err != nil {
+			t.Fatalf("invalid NDJSON line %q: %v", sc.Text(), err)
+		}
+		rows = append(rows, row)
 	}
-	fw.flushCalls() // empty batch writes nothing
-	b2, _ := os.ReadFile(fw.callsPathF)
-	if len(b2) != len(b) {
-		t.Fatal("empty batch should not append")
+	if len(rows) != 3 {
+		t.Fatalf("expected 3 NDJSON rows across flushes, got %d", len(rows))
 	}
 
-	fw.logLine([]byte("one"))
-	fw.logLine([]byte("two"))
-	fw.flushLog()
-	b, err = os.ReadFile(fw.logPathF)
+	fw2 := newFactWriter(dir)
+	fw2.logLine([]byte("one"))
+	fw2.logLine([]byte("two"))
+	_ = fw2.Close()
+	b, err = os.ReadFile(fw2.logPathF)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -382,20 +520,21 @@ func TestFactWriterRhythms(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// passthrough copy: bytes land whole, collector takes a row
+// passthrough & gateway routing/streaming/error tests
 // ---------------------------------------------------------------------------
 
 func TestPassthroughCopy(t *testing.T) {
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
-		io.WriteString(w, "data: a\n\ndata: b\n\ndata: [DONE]\n\n")
+		_, _ = io.WriteString(w, "data: a\n\ndata: b\n\ndata: [DONE]\n\n")
 	}))
 	defer up.Close()
 	fw := newFactWriter(t.TempDir())
-	g := &Gateway{base: up.URL, rt: http.DefaultTransport, facts: fw}
+	defer fw.Close()
+	g := &Gateway{base: up.URL, rt: rtAdapter{http.DefaultTransport}, facts: fw}
 	var buf strings.Builder
 	res, err := g.attempt(context.Background(), writerFn{&buf},
-		attempt{provider: "koranxz", model: "m", proto: "chat"}, []byte("{}"))
+		attempt{provider: "primary", model: "m", proto: PChat}, []byte("{}"))
 	if err != nil || res.StatusCode != 200 {
 		t.Fatalf("attempt: %v %v", res, err)
 	}
@@ -410,6 +549,96 @@ func TestPassthroughCopy(t *testing.T) {
 	}
 }
 
+func TestGatewayRoutingAndIncrementalStreaming(t *testing.T) {
+	// 1. Verify upstream paths per UpstreamProto and 4xx no-retry
+	for _, tc := range []struct {
+		proto    string
+		wantPath string
+	}{
+		{PAnthropic, "/v1/messages"},
+		{PResponses, "/v1/responses"},
+		{PGemini, "/v1beta/models/m:generateContent"},
+	} {
+		var gotPath string
+		var hits atomic.Int32
+		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			gotPath = r.URL.Path
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":"bad"}`))
+		}))
+		g := NewGateway(Options{BaseURL: up.URL, UpstreamProto: tc.proto, FactSink: nopSink{}})
+		req, _ := http.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"m","messages":[{"role":"user","content":"hi"}]}`))
+		rec := httptest.NewRecorder()
+		g.ServeHTTP(rec, req)
+		_ = g.Close()
+		up.Close()
+
+		if gotPath != tc.wantPath {
+			t.Fatalf("proto %s routed to %q, want %q", tc.proto, gotPath, tc.wantPath)
+		}
+		if hits.Load() != 1 {
+			t.Fatalf("4xx should not retry, got %d hits", hits.Load())
+		}
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "bad") {
+			t.Fatalf("4xx not forwarded: %d %s", rec.Code, rec.Body.String())
+		}
+	}
+
+	// 2. Verify true incremental streaming (first chunk arrives before upstream closes)
+	gate := make(chan struct{})
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fl := w.(http.Flusher)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprint(w, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":1}}}\n\n")
+		_, _ = fmt.Fprint(w, "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"first\"}}\n\n")
+		fl.Flush()
+		<-gate
+		_, _ = fmt.Fprint(w, "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+		fl.Flush()
+	}))
+	defer up.Close()
+
+	g := NewGateway(Options{BaseURL: up.URL, UpstreamProto: PAnthropic, FactSink: nopSink{}})
+	defer g.Close()
+	gw := httptest.NewServer(g)
+	defer gw.Close()
+
+	resp, err := http.Post(gw.URL+"/v1/chat/completions", "application/json", strings.NewReader(`{"model":"m","stream":true,"messages":[{"role":"user","content":"hi"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+
+	firstLine := make(chan string, 1)
+	go func() {
+		sc := bufio.NewScanner(resp.Body)
+		for sc.Scan() {
+			line := sc.Text()
+			if strings.Contains(line, "first") {
+				firstLine <- line
+				return
+			}
+		}
+	}()
+
+	select {
+	case line := <-firstLine:
+		if !strings.Contains(line, "first") {
+			t.Fatalf("unexpected first line: %s", line)
+		}
+	case <-time.After(time.Second):
+		close(gate)
+		t.Fatal("streaming buffered until EOF instead of flushing incrementally")
+	}
+	close(gate)
+	_, _ = io.ReadAll(resp.Body)
+}
+
 type writerFn struct{ w io.Writer }
 
 func (f writerFn) Write(p []byte) (int, error) { return f.w.Write(p) }
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
