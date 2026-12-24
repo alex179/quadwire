@@ -74,7 +74,7 @@ The 54-line protocol feature surface, per path:
 |---|---|---|
 | Chat | roles, tools/tool_choice/tool_calls, stream+include_usage, reasoning, response_format, stop, max_tokens, service_tier, prompt_cache_key, temperature, top_p | partial tool calls, gemini signature replay, MiniMax think tag, legacy functions, seed/n/logprobs/logit_bias/penalties, user/audio/prediction, image_url / image parts |
 | Messages | system blocks, text/thinking/tool_use/tool_result/redacted_thinking, tools, tool_choice, thinking budget, output_config, speed, stop_sequences, scalars | defer_loading, media_type/source fields, domains, server-tool translation, citations/batch/container, asSent, byte-exact seal, TTL family |
-| Gemini | systemInstruction, contents/parts (text/thought/thoughtSignature/functionCall/functionResponse), declarations, generationConfig family, includeThoughts | fileData, allowedFunctionNames, toolConfig, imageConfig/code-exec, safetySettings/cachedContent, live/bidi |
+| Gemini | systemInstruction, contents/parts (text/thought/thoughtSignature/functionCall/functionResponse), declarations, generationConfig family, includeThoughts | fileData, allowedFunctionNames, toolConfig, imageConfig/code-exec, safetySettings/cachedContent, live/bidi, inlineData / image parts |
 | Responses | instructions, input items, named events, completed/failed terminal, tools function, tool_choice, parallel, truncation, metadata, text.format/verbosity | previous_response_id, WS dialect, reasoning seal, custom tool, hosted tools, compact, include |
 
 Support = write-set; full fidelity = passthrough; coverage = per-edge
@@ -128,6 +128,17 @@ exported field hides an unexported type, it fails there.
 sniff, translate end-to-end, passthrough byte equality, concurrency
 primitives (queue wake order, FIFO, RPM window, stall resend, WS graceful
 close, fact rhythms), and the four Example functions. `go test ./...`.
+
+## Run it
+
+```
+go run ./cmd/quadwire-gw -addr 127.0.0.1:3425 -upstream https://upstream.example.com -proto anthropic
+```
+
+Flags: -addr, -upstream, -proto, -facts (sink directory), -key-concurrency,
+-max-sessions, -rpm. The rpm window keys on the X-Magpie-Who header; a
+standalone server has no candidate layer, so -rpm installs it under the
+empty who.
 
 ## Handover and review
 

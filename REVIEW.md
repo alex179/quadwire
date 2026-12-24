@@ -202,7 +202,7 @@ same in magpie and new-api):
 |---|---|
 | Chat | partial tool calls, gemini signature replay, MiniMax think tag, legacy functions, seed/n/logprobs/logit_bias/penalties, user/audio/prediction, **image_url / image parts** (parse and build both drop them; found by running the checklist against the tree) |
 | Messages | defer_loading, media_type/source fields, domains, server-tool translation, citations/batch/container, asSent, byte-exact seal, TTL family |
-| Gemini | fileData, allowedFunctionNames, toolConfig, imageConfig/code-exec, safetySettings/cachedContent, live/bidi |
+| Gemini | fileData, allowedFunctionNames, toolConfig, imageConfig/code-exec, safetySettings/cachedContent, live/bidi, **inlineData / image parts** (parse keeps the mime, drops the data; build drops KImage — second checklist-run drift, same species as chat image_url) |
 | Responses | previous_response_id, WS dialect, reasoning seal, custom tool, hosted tools, compact, include |
 
 The signature survives only edges whose both sides carry a signature field
@@ -251,6 +251,10 @@ The signature survives only edges whose both sides carry a signature field
 12. **consumer/** — if an exported field hides an unexported type, it fails
     here first.
 13. **gates** — run the commands in Part A's table.
+
+The checklist has been run twice against the tree. The first run caught
+the chat image_url drift (step 5); the second caught the gemini inlineData
+drift (steps 3 and 5) and re-verified steps 6, 9 and 10 clean.
 
 ### Reproduction
 
