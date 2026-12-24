@@ -15,6 +15,7 @@ type gPart struct {
 	FunctionCall     *gFC         `json:"functionCall,omitempty"`
 	FunctionResponse *gFR         `json:"functionResponse,omitempty"`
 	Data             *gInlineData `json:"inlineData,omitempty"`
+	FileData         *gFileData   `json:"fileData,omitempty"`
 }
 
 type gFC struct {
@@ -34,6 +35,11 @@ type gInlineData struct {
 	Data     string `json:"data,omitempty"`
 }
 
+type gFileData struct {
+	MimeType string `json:"mimeType,omitempty"`
+	FileURI  string `json:"fileUri,omitempty"`
+}
+
 type gContent struct {
 	Role  string  `json:"role,omitempty"`
 	Parts []gPart `json:"parts,omitempty"`
@@ -49,6 +55,15 @@ type gTool struct {
 	FunctionDeclarations []gDecl `json:"functionDeclarations,omitempty"`
 }
 
+type gFuncCallingCfg struct {
+	Mode                 string   `json:"mode,omitempty"`
+	AllowedFunctionNames []string `json:"allowedFunctionNames,omitempty"`
+}
+
+type gToolConfig struct {
+	FunctionCallingConfig *gFuncCallingCfg `json:"functionCallingConfig,omitempty"`
+}
+
 type gThinkingCfg struct {
 	ThinkingBudget  *int   `json:"thinkingBudget,omitempty"`
 	ThinkingLevel   string `json:"thinkingLevel,omitempty"`
@@ -59,6 +74,10 @@ type gGenCfg struct {
 	MaxOutputTokens  *int            `json:"maxOutputTokens,omitempty"`
 	Temperature      *float64        `json:"temperature,omitempty"`
 	TopP             *float64        `json:"topP,omitempty"`
+	TopK             *int            `json:"topK,omitempty"`
+	Seed             *int            `json:"seed,omitempty"`
+	PresencePenalty  *float64        `json:"presencePenalty,omitempty"`
+	FrequencyPenalty *float64        `json:"frequencyPenalty,omitempty"`
 	StopSequences    json.RawMessage `json:"stopSequences,omitempty"`
 	ResponseMimeType string          `json:"responseMimeType,omitempty"`
 	ResponseSchema   json.RawMessage `json:"responseSchema,omitempty"`
@@ -67,10 +86,13 @@ type gGenCfg struct {
 }
 
 type gReq struct {
-	Contents          []gContent `json:"contents"`
-	SystemInstruction *gContent  `json:"systemInstruction,omitempty"`
-	Tools             []gTool    `json:"tools,omitempty"`
-	GenerationConfig  *gGenCfg   `json:"generationConfig,omitempty"`
+	Contents          []gContent      `json:"contents"`
+	SystemInstruction *gContent       `json:"systemInstruction,omitempty"`
+	Tools             []gTool         `json:"tools,omitempty"`
+	ToolConfig        *gToolConfig    `json:"toolConfig,omitempty"`
+	GenerationConfig  *gGenCfg        `json:"generationConfig,omitempty"`
+	SafetySettings    json.RawMessage `json:"safetySettings,omitempty"`
+	CachedContent     string          `json:"cachedContent,omitempty"`
 }
 
 type gUsage struct {
@@ -95,13 +117,19 @@ func parseGemini(body []byte) (*Request, error) {
 	if err := json.Unmarshal(body, &r); err != nil {
 		return nil, err
 	}
-	req := &Request{}
+	req := &Request{
+		SafetySettings: r.SafetySettings,
+		CachedContent:  r.CachedContent,
+	}
 	if r.SystemInstruction != nil {
 		for _, p := range r.SystemInstruction.Parts {
 			if p.Text != "" {
 				req.System = append(req.System, Part{Kind: KText, Text: p.Text})
 			}
 		}
+	}
+	if r.ToolConfig != nil {
+		req.ToolChoice = toolChoiceFromGemini(r.ToolConfig)
 	}
 	if r.GenerationConfig != nil {
 		g := r.GenerationConfig
@@ -110,6 +138,10 @@ func parseGemini(body []byte) (*Request, error) {
 		}
 		req.Temperature = g.Temperature
 		req.TopP = g.TopP
+		req.TopK = g.TopK
+		req.Seed = g.Seed
+		req.PresencePenalty = g.PresencePenalty
+		req.FrequencyPenalty = g.FrequencyPenalty
 		req.Stop = g.StopSequences
 		req.ResponseMimeType = g.ResponseMimeType
 		req.ResponseSchema = g.ResponseSchema
@@ -119,6 +151,9 @@ func parseGemini(body []byte) (*Request, error) {
 				req.ThinkingBudget = *g.ThinkingConfig.ThinkingBudget
 			}
 			req.ThinkingLevel = g.ThinkingConfig.ThinkingLevel
+			if req.Reasoning == "" && g.ThinkingConfig.ThinkingLevel != "" {
+				req.Reasoning = normThinkingLevel(g.ThinkingConfig.ThinkingLevel)
+			}
 			req.IncludeThoughts = g.ThinkingConfig.IncludeThoughts
 		}
 	}
@@ -127,6 +162,7 @@ func parseGemini(body []byte) (*Request, error) {
 			req.Tools = append(req.Tools, Tool{Name: d.Name, Description: d.Description, Schema: d.Parameters})
 		}
 	}
+	req.Messages = make([]Message, 0, len(r.Contents))
 	for _, c := range r.Contents {
 		role := "user"
 		if c.Role == "model" {
@@ -156,7 +192,17 @@ func parseGemini(body []byte) (*Request, error) {
 				}
 				msg.Parts = append(msg.Parts, Part{Kind: KToolResult, Result: ToolResult{ID: p.FunctionResponse.ID, Name: p.FunctionResponse.Name, Content: content}})
 			case p.Data != nil:
-				msg.Parts = append(msg.Parts, Part{Kind: KImage, Images: []string{p.Data.MimeType, p.Data.Data}})
+				msg.Parts = append(msg.Parts, Part{
+					Kind:   KImage,
+					Image:  &ImagePart{MimeType: p.Data.MimeType, Data: p.Data.Data},
+					Images: []string{p.Data.MimeType, p.Data.Data},
+				})
+			case p.FileData != nil:
+				msg.Parts = append(msg.Parts, Part{
+					Kind:   KImage,
+					Image:  &ImagePart{URL: p.FileData.FileURI, MimeType: p.FileData.MimeType},
+					Images: []string{p.FileData.MimeType, p.FileData.FileURI},
+				})
 			case p.Thought != nil && *p.Thought:
 				msg.Parts = append(msg.Parts, Part{Kind: KThinking, Text: p.Text, Thought: true, Signature: p.ThoughtSignature, SignedBy: PGemini})
 			case p.Text != "":
@@ -171,7 +217,10 @@ func parseGemini(body []byte) (*Request, error) {
 }
 
 func buildGemini(r *Request) ([]byte, error) {
-	out := gReq{}
+	out := gReq{
+		SafetySettings: r.SafetySettings,
+		CachedContent:  r.CachedContent,
+	}
 	callIDToName := map[string]string{}
 	for _, m := range r.Messages {
 		for _, p := range m.Parts {
@@ -192,21 +241,33 @@ func buildGemini(r *Request) ([]byte, error) {
 		}
 		out.Tools[0].FunctionDeclarations = append(out.Tools[0].FunctionDeclarations, gDecl{Name: t.Name, Description: t.Description, Parameters: t.Schema})
 	}
+	if r.ToolChoice != nil {
+		out.ToolConfig = geminiToolConfigOf(r.ToolChoice)
+	}
+	respMime, respSchema := buildGeminiResponseSchema(r)
 	gc := &gGenCfg{
 		Temperature:      r.Temperature,
 		TopP:             r.TopP,
-		StopSequences:    r.Stop,
-		ResponseMimeType: r.ResponseMimeType,
-		ResponseSchema:   r.ResponseSchema,
+		TopK:             r.TopK,
+		Seed:             r.Seed,
+		PresencePenalty:  r.PresencePenalty,
+		FrequencyPenalty: r.FrequencyPenalty,
+		StopSequences:    stopSequencesArray(r.Stop),
+		ResponseMimeType: respMime,
+		ResponseSchema:   respSchema,
 		ServiceTier:      r.ServiceTier,
 	}
 	if r.MaxTokens > 0 {
 		maxT := r.MaxTokens
 		gc.MaxOutputTokens = &maxT
 	}
-	if r.ThinkingBudget > 0 || r.ThinkingLevel != "" || r.IncludeThoughts {
+	level := r.ThinkingLevel
+	if level == "" && r.Reasoning != "" {
+		level = normThinkingLevel(r.Reasoning)
+	}
+	if r.ThinkingBudget > 0 || level != "" || r.IncludeThoughts {
 		tc := &gThinkingCfg{
-			ThinkingLevel:   r.ThinkingLevel,
+			ThinkingLevel:   level,
 			IncludeThoughts: r.IncludeThoughts,
 		}
 		if r.ThinkingBudget > 0 {
@@ -215,9 +276,10 @@ func buildGemini(r *Request) ([]byte, error) {
 		}
 		gc.ThinkingConfig = tc
 	}
-	if gc.Temperature != nil || gc.TopP != nil || len(gc.StopSequences) > 0 || gc.ResponseMimeType != "" || len(gc.ResponseSchema) > 0 || gc.ServiceTier != "" || gc.ThinkingConfig != nil || gc.MaxOutputTokens != nil {
+	if gc.Temperature != nil || gc.TopP != nil || gc.TopK != nil || gc.Seed != nil || gc.PresencePenalty != nil || gc.FrequencyPenalty != nil || len(gc.StopSequences) > 0 || gc.ResponseMimeType != "" || len(gc.ResponseSchema) > 0 || gc.ServiceTier != "" || gc.ThinkingConfig != nil || gc.MaxOutputTokens != nil {
 		out.GenerationConfig = gc
 	}
+	out.Contents = make([]gContent, 0, len(r.Messages))
 	for _, m := range r.Messages {
 		if m.Role == "system" || m.Role == "developer" {
 			for _, p := range m.Parts {
@@ -235,6 +297,18 @@ func buildGemini(r *Request) ([]byte, error) {
 			switch p.Kind {
 			case KText:
 				c.Parts = append(c.Parts, gPart{Text: p.Text})
+			case KImage:
+				if p.Image != nil {
+					if p.Image.Data != "" {
+						mime := p.Image.MimeType
+						if mime == "" {
+							mime = "image/png"
+						}
+						c.Parts = append(c.Parts, gPart{Data: &gInlineData{MimeType: mime, Data: p.Image.Data}})
+					} else if p.Image.URL != "" {
+						c.Parts = append(c.Parts, gPart{FileData: &gFileData{MimeType: p.Image.MimeType, FileURI: p.Image.URL}})
+					}
+				}
 			case KThinking:
 				tr := true
 				sig := ""
@@ -265,7 +339,10 @@ func buildGemini(r *Request) ([]byte, error) {
 	return json.Marshal(out)
 }
 
-type geminiStreamDecoder struct{}
+type geminiStreamDecoder struct {
+	ds          []Delta
+	nextToolIdx int
+}
 
 func newGeminiStreamDecoder() streamDecoder { return &geminiStreamDecoder{} }
 
@@ -274,7 +351,7 @@ func (d *geminiStreamDecoder) Feed(_ string, data []byte) ([]Delta, error) {
 	if json.Unmarshal(data, &c) != nil {
 		return nil, nil
 	}
-	var ds []Delta
+	d.ds = d.ds[:0]
 	for _, cand := range c.Candidates {
 		for _, p := range cand.Content.Parts {
 			switch {
@@ -283,20 +360,32 @@ func (d *geminiStreamDecoder) Feed(_ string, data []byte) ([]Delta, error) {
 				if len(p.FunctionCall.Args) > 0 {
 					args = string(p.FunctionCall.Args)
 				}
-				ds = append(ds, Delta{Kind: KToolCall, ToolID: p.FunctionCall.ID, ToolName: p.FunctionCall.Name, ArgsDelta: args})
+				d.ds = append(d.ds, Delta{
+					Kind:      KToolCall,
+					ToolIndex: d.nextToolIdx,
+					ToolID:    p.FunctionCall.ID,
+					ToolName:  p.FunctionCall.Name,
+					ArgsDelta: args,
+				})
+				d.nextToolIdx++
 			case p.Thought != nil && *p.Thought:
-				ds = append(ds, Delta{Kind: KThinking, Text: p.Text})
+				d.ds = append(d.ds, Delta{
+					Kind:           KThinking,
+					Text:           p.Text,
+					SignatureDelta: p.ThoughtSignature,
+					SignedBy:       PGemini,
+				})
 			case p.Text != "":
-				ds = append(ds, Delta{Kind: KText, Text: p.Text})
+				d.ds = append(d.ds, Delta{Kind: KText, Text: p.Text})
 			}
 		}
 		if cand.FinishReason != "" {
-			ds = append(ds, Delta{Finish: normFinish(cand.FinishReason)})
+			d.ds = append(d.ds, Delta{Finish: normFinish(cand.FinishReason)})
 		}
 	}
 	if c.UsageMetadata != nil {
 		u := c.UsageMetadata
-		ds = append(ds, Delta{Usage: &Usage{
+		d.ds = append(d.ds, Delta{Usage: &Usage{
 			Prompt:     u.PromptTokenCount,
 			Completion: u.CandidatesTokenCount,
 			Reasoning:  u.ThoughtsTokenCount,
@@ -305,7 +394,7 @@ func (d *geminiStreamDecoder) Feed(_ string, data []byte) ([]Delta, error) {
 			Counted:    true,
 		}})
 	}
-	return ds, nil
+	return d.ds, nil
 }
 
 func (d *geminiStreamDecoder) Flush() []Delta { return nil }
@@ -318,6 +407,7 @@ type geminiPendingTool struct {
 }
 
 type geminiStreamEncoder struct {
+	buf           bytes.Buffer
 	pendingTools  []*geminiPendingTool
 	pendingFinish string
 	pendingUsage  *Usage
@@ -326,7 +416,7 @@ type geminiStreamEncoder struct {
 
 func newGeminiStreamEncoder() streamEncoder { return &geminiStreamEncoder{} }
 
-func (e *geminiStreamEncoder) appendChunk(buf *bytes.Buffer, parts []gPart, finish string, usage *gUsage) error {
+func (e *geminiStreamEncoder) appendChunk(parts []gPart, finish string, usage *gUsage) error {
 	c := gResp{
 		Candidates: []gCandidate{{
 			Content:      gContent{Role: "model", Parts: parts},
@@ -338,13 +428,13 @@ func (e *geminiStreamEncoder) appendChunk(buf *bytes.Buffer, parts []gPart, fini
 	if err != nil {
 		return err
 	}
-	buf.WriteString("data: ")
-	buf.Write(b)
-	buf.WriteString("\n\n")
+	e.buf.WriteString("data: ")
+	e.buf.Write(b)
+	e.buf.WriteString("\n\n")
 	return nil
 }
 
-func (e *geminiStreamEncoder) flushTools(buf *bytes.Buffer) error {
+func (e *geminiStreamEncoder) flushTools() error {
 	if len(e.pendingTools) == 0 {
 		return nil
 	}
@@ -359,7 +449,7 @@ func (e *geminiStreamEncoder) flushTools(buf *bytes.Buffer) error {
 		})
 	}
 	e.pendingTools = nil
-	return e.appendChunk(buf, parts, "", nil)
+	return e.appendChunk(parts, "", nil)
 }
 
 func (e *geminiStreamEncoder) toolFor(idx int) *geminiPendingTool {
@@ -374,18 +464,18 @@ func (e *geminiStreamEncoder) toolFor(idx int) *geminiPendingTool {
 }
 
 func (e *geminiStreamEncoder) Encode(d Delta) ([]byte, error) {
-	var buf bytes.Buffer
+	e.buf.Reset()
 	switch {
 	case d.Done:
-		if err := e.finishStream(&buf); err != nil {
+		if err := e.finishStream(); err != nil {
 			return nil, err
 		}
 	case d.Kind == KServerBlock && (d.Finish == "error" || d.Finish == "failed"):
-		if err := e.flushTools(&buf); err != nil {
+		if err := e.flushTools(); err != nil {
 			return nil, err
 		}
 		e.pendingFinish = d.Finish
-		if err := e.finishStream(&buf); err != nil {
+		if err := e.finishStream(); err != nil {
 			return nil, err
 		}
 	case d.Usage != nil || d.Finish != "":
@@ -407,30 +497,41 @@ func (e *geminiStreamEncoder) Encode(d Delta) ([]byte, error) {
 			pt.args.WriteString(d.ArgsDelta)
 		}
 	case d.Kind == KThinking:
-		if err := e.flushTools(&buf); err != nil {
+		sig := ""
+		if d.SignedBy == "" || d.SignedBy == PGemini {
+			sig = d.SignatureDelta
+		}
+		if d.Text == "" && sig == "" {
+			return nil, nil
+		}
+		if err := e.flushTools(); err != nil {
 			return nil, err
 		}
-		tr := true
-		if err := e.appendChunk(&buf, []gPart{{Text: d.Text, Thought: &tr}}, "", nil); err != nil {
-			return nil, err
+		e.buf.WriteString(`data: {"candidates":[{"content":{"role":"model","parts":[{"text":`)
+		writeJSONString(&e.buf, d.Text)
+		e.buf.WriteString(`,"thought":true`)
+		if sig != "" {
+			e.buf.WriteString(`,"thoughtSignature":`)
+			writeJSONString(&e.buf, sig)
 		}
+		e.buf.WriteString("}]}}]}\n\n")
 	default: // KText
-		if err := e.flushTools(&buf); err != nil {
+		if err := e.flushTools(); err != nil {
 			return nil, err
 		}
-		if err := e.appendChunk(&buf, []gPart{{Text: d.Text}}, "", nil); err != nil {
-			return nil, err
-		}
+		e.buf.WriteString(`data: {"candidates":[{"content":{"role":"model","parts":[{"text":`)
+		writeJSONString(&e.buf, d.Text)
+		e.buf.WriteString("}]}}]}\n\n")
 	}
-	return buf.Bytes(), nil
+	return e.buf.Bytes(), nil
 }
 
-func (e *geminiStreamEncoder) finishStream(buf *bytes.Buffer) error {
+func (e *geminiStreamEncoder) finishStream() error {
 	if e.finished {
 		return nil
 	}
 	e.finished = true
-	if err := e.flushTools(buf); err != nil {
+	if err := e.flushTools(); err != nil {
 		return err
 	}
 	if e.pendingFinish == "" && e.pendingUsage == nil {
@@ -449,13 +550,13 @@ func (e *geminiStreamEncoder) finishStream(buf *bytes.Buffer) error {
 	if e.pendingFinish != "" {
 		fin = geminiFinishOf(e.pendingFinish)
 	}
-	return e.appendChunk(buf, []gPart{}, fin, usage)
+	return e.appendChunk([]gPart{}, fin, usage)
 }
 
 func (e *geminiStreamEncoder) Flush() ([]byte, error) {
-	var buf bytes.Buffer
-	if err := e.finishStream(&buf); err != nil {
+	e.buf.Reset()
+	if err := e.finishStream(); err != nil {
 		return nil, err
 	}
-	return buf.Bytes(), nil
+	return e.buf.Bytes(), nil
 }

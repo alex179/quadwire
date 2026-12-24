@@ -7,9 +7,14 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"flag"
 	"log"
 	"net/http"
+	"os/signal"
+	"syscall"
+	"time"
 
 	qw "github.com/alex179/quadwire"
 )
@@ -37,6 +42,25 @@ func main() {
 
 	g := qw.NewGateway(opts)
 	defer g.Close()
+
+	srv := &http.Server{
+		Addr:              *addr,
+		Handler:           g,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	go func() {
+		<-ctx.Done()
+		shutCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutCtx)
+	}()
+
 	log.Printf("quadwire listening on %s -> %s (%s)", *addr, *upstream, *proto)
-	log.Fatal(http.ListenAndServe(*addr, g))
+	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		_ = g.Close()
+		log.Fatal(err)
+	}
 }

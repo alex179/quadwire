@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -21,6 +22,15 @@ type callRow struct {
 	At        time.Time
 }
 
+type pendingRow struct {
+	RequestID string
+	Model     string
+	Served    string
+	Usage     Usage
+	HasUsage  bool
+	At        time.Time
+}
+
 type fileSink struct {
 	affMu         sync.Mutex
 	affDirty      bool
@@ -29,10 +39,12 @@ type fileSink struct {
 	affMaxEntries int
 	affSticks     map[string]string
 
-	callsMu  sync.Mutex
-	callsQ   []callRow
-	callsMax int
-	callsT   time.Duration
+	callsMu    sync.Mutex
+	callsQ     []pendingRow
+	callsSpare []pendingRow
+	callsMax   int
+	callsT     time.Duration
+	dropped    atomic.Uint64
 
 	logMu  sync.Mutex
 	logBuf []byte
@@ -40,13 +52,15 @@ type fileSink struct {
 	logT   time.Duration
 
 	writeMu    sync.Mutex
+	callsBuf   bytes.Buffer
 	callsPathF string
 	logPathF   string
 
-	flushCh   chan struct{}
-	stop      chan struct{}
-	done      chan struct{}
-	closeOnce sync.Once
+	flushCh    chan struct{}
+	logFlushCh chan struct{}
+	stop       chan struct{}
+	done       chan struct{}
+	closeOnce  sync.Once
 }
 
 func newFileSink(dir string) *fileSink {
@@ -56,12 +70,14 @@ func newFileSink(dir string) *fileSink {
 		affMaxEntries: 10000,
 		affSticks:     map[string]string{},
 		callsMax:      512,
+		callsSpare:    make([]pendingRow, 0, 512),
 		callsT:        180 * time.Second,
 		logMax:        1 << 20,
 		logT:          10 * time.Minute,
 		callsPathF:    dir + "/calls.ndjson",
 		logPathF:      dir + "/log-v1.bin",
 		flushCh:       make(chan struct{}, 1),
+		logFlushCh:    make(chan struct{}, 1),
 		stop:          make(chan struct{}),
 		done:          make(chan struct{}),
 	}
@@ -71,15 +87,22 @@ func newFileSink(dir string) *fileSink {
 
 func newFactWriter(dir string) *fileSink { return newFileSink(dir) }
 
-// Record enqueues one request's row without blocking on disk I/O.
+// Record enqueues one request's row without JSON marshaling or disk I/O.
 func (fw *fileSink) Record(rec Record) {
-	row := callRow{RequestID: rec.ID, Model: rec.Model, Served: rec.Provider, At: rec.At}
-	if rec.Usage.Counted || rec.Usage.Prompt > 0 || rec.Usage.Completion > 0 {
-		row.Usage, _ = json.Marshal(rec.Usage)
+	hasUsage := rec.Usage.Counted || rec.Usage.Prompt > 0 || rec.Usage.Completion > 0
+	row := pendingRow{
+		RequestID: rec.ID,
+		Model:     rec.Model,
+		Served:    rec.Provider,
+		Usage:     rec.Usage,
+		HasUsage:  hasUsage,
+		At:        rec.At,
 	}
 	fw.callsMu.Lock()
-	if len(fw.callsQ) < fw.callsMax*4 {
+	if len(fw.callsQ) < fw.callsMax*8 {
 		fw.callsQ = append(fw.callsQ, row)
+	} else {
+		fw.dropped.Add(1)
 	}
 	full := len(fw.callsQ) >= fw.callsMax
 	fw.callsMu.Unlock()
@@ -89,6 +112,11 @@ func (fw *fileSink) Record(rec Record) {
 		default:
 		}
 	}
+}
+
+// Dropped returns the number of rows dropped when the memory queue saturated.
+func (fw *fileSink) Dropped() uint64 {
+	return fw.dropped.Load()
 }
 
 func (fw *fileSink) run() {
@@ -109,6 +137,8 @@ func (fw *fileSink) run() {
 			fw.flushLog()
 		case <-fw.flushCh:
 			fw.flushCalls()
+		case <-fw.logFlushCh:
+			fw.flushLog()
 		case <-fw.stop:
 			fw.flushAffinity()
 			fw.flushCalls()
@@ -147,9 +177,14 @@ func (fw *fileSink) flushAffinity() {
 		fw.affMu.Unlock()
 		return
 	}
-	b, _ := json.Marshal(fw.affSticks)
+	snap := make(map[string]string, len(fw.affSticks))
+	for k, v := range fw.affSticks {
+		snap[k] = v
+	}
 	fw.affDirty = false
 	fw.affMu.Unlock()
+
+	b, _ := json.Marshal(snap)
 
 	fw.writeMu.Lock()
 	writeFile(fw.affPath, b)
@@ -159,26 +194,48 @@ func (fw *fileSink) flushAffinity() {
 func (fw *fileSink) flushCalls() {
 	fw.callsMu.Lock()
 	batch := fw.callsQ
-	fw.callsQ = nil
+	fw.callsQ = fw.callsSpare[:0]
+	fw.callsSpare = nil
 	fw.callsMu.Unlock()
 	if len(batch) == 0 {
+		fw.callsMu.Lock()
+		if fw.callsSpare == nil && cap(batch) > 0 {
+			fw.callsSpare = batch[:0]
+		}
+		fw.callsMu.Unlock()
 		return
 	}
-	var buf bytes.Buffer
-	for _, row := range batch {
+
+	fw.writeMu.Lock()
+	fw.callsBuf.Reset()
+	for _, pr := range batch {
+		row := callRow{
+			RequestID: pr.RequestID,
+			Model:     pr.Model,
+			Served:    pr.Served,
+			At:        pr.At,
+		}
+		if pr.HasUsage {
+			row.Usage, _ = json.Marshal(pr.Usage)
+		}
 		b, err := json.Marshal(row)
 		if err != nil {
 			continue
 		}
-		buf.Write(b)
-		buf.WriteByte('\n')
+		fw.callsBuf.Write(b)
+		fw.callsBuf.WriteByte('\n')
 	}
-	if buf.Len() == 0 {
-		return
+	if fw.callsBuf.Len() > 0 {
+		appendFile(fw.callsPathF, fw.callsBuf.Bytes())
 	}
-	fw.writeMu.Lock()
-	appendFile(fw.callsPathF, buf.Bytes())
 	fw.writeMu.Unlock()
+
+	clear(batch)
+	fw.callsMu.Lock()
+	if fw.callsSpare == nil && cap(batch) <= fw.callsMax*8 {
+		fw.callsSpare = batch[:0]
+	}
+	fw.callsMu.Unlock()
 }
 
 func (fw *fileSink) logLine(line []byte) {
@@ -188,7 +245,10 @@ func (fw *fileSink) logLine(line []byte) {
 	full := len(fw.logBuf) >= fw.logMax
 	fw.logMu.Unlock()
 	if full {
-		fw.flushLog()
+		select {
+		case fw.logFlushCh <- struct{}{}:
+		default:
+		}
 	}
 }
 

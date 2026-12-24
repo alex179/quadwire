@@ -1,6 +1,7 @@
 package quadwire
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -89,6 +90,7 @@ type Gateway struct {
 	slots          *keySlotGate
 	sessions       *sessionCap
 	rt             roundTripper
+	ownTransport   *http.Transport
 	facts          FactSink
 	base           string
 	chain          roundTripper
@@ -107,8 +109,18 @@ func NewGateway(o Options) *Gateway {
 	}
 	o.BaseURL = strings.TrimRight(o.BaseURL, "/")
 	rt := o.RT
+	var ownTR *http.Transport
 	if rt == nil {
-		rt = http.DefaultTransport
+		if dt, ok := http.DefaultTransport.(*http.Transport); ok {
+			cloned := dt.Clone()
+			cloned.MaxIdleConns = 256
+			cloned.MaxIdleConnsPerHost = 128
+			cloned.IdleConnTimeout = 90 * time.Second
+			ownTR = cloned
+			rt = cloned
+		} else {
+			rt = http.DefaultTransport
+		}
 	}
 	if o.Stall <= 0 {
 		o.Stall = bodyStall
@@ -139,6 +151,7 @@ func NewGateway(o Options) *Gateway {
 		slots:          newKeySlotGate(),
 		sessions:       &sessionCap{caps: map[string]int{}, out: map[string]int{}},
 		rt:             rtAdapter{rt: rt},
+		ownTransport:   ownTR,
 		facts:          o.FactSink,
 		base:           o.BaseURL,
 		upstreamProto:  o.UpstreamProto,
@@ -173,14 +186,23 @@ func (g *Gateway) buildHandler() http.Handler {
 		}
 		defer r.Body.Close()
 		r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
-		body, err := io.ReadAll(r.Body)
+		var body []byte
+		var err error
+		if r.ContentLength > 0 && r.ContentLength <= maxBytes {
+			buf := bytes.NewBuffer(make([]byte, 0, r.ContentLength))
+			_, err = io.Copy(buf, r.Body)
+			body = buf.Bytes()
+		} else {
+			body, err = io.ReadAll(r.Body)
+		}
 		if err != nil {
+			proto := ProtoOfPath(r.URL.Path)
 			var maxErr *http.MaxBytesError
 			if errors.As(err, &maxErr) {
-				writeJSONError(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "request body too large")
+				writeProtoError(w, proto, http.StatusRequestEntityTooLarge, "invalid_request_error", "request body too large")
 				return
 			}
-			writeJSONError(w, http.StatusBadRequest, "invalid_request_error", "failed to read request body")
+			writeProtoError(w, proto, http.StatusBadRequest, "invalid_request_error", "failed to read request body")
 			return
 		}
 		g.serve(w, r, body)
@@ -201,8 +223,11 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 // Close flushes and stops background resources owned by the gateway (such as
-// the default file FactSink).
+// the default file FactSink and cloned idle transport connections).
 func (g *Gateway) Close() error {
+	if g.ownTransport != nil {
+		g.ownTransport.CloseIdleConnections()
+	}
 	if c, ok := g.facts.(interface{ Close() error }); ok {
 		return c.Close()
 	}

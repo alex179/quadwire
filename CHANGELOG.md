@@ -1,6 +1,48 @@
 # Changelog
 
-## v0.2.0 — 2026-12-24
+## v0.2.1: 2026-12-24
+
+### Protocol & Streaming Improvements
+
+- **Full multimodal & provider-feature mesh**: added `ImagePart` (inline
+  base64 + remote URL), `ToolResult.IsError`, `CacheControl`, structured outputs
+  (`json_schema` / `json_object`), cross-protocol `tool_choice` (including
+  Gemini `ToolConfig`), sampling/session fields (`seed`, `presence_penalty`,
+  `frequency_penalty`, `user`, `previous_response_id`, `store`,
+  `safetySettings`, `cachedContent`), reasoning `signature_delta` /
+  `thoughtSignature` preservation, Responses `response.completed.output`,
+  and protocol-native error envelopes (`writeProtoError`).
+- **Interleaved parallel tool streaming**: updated `anthropicStreamEncoder` to
+  buffer secondary interleaved `ToolIndex` calls cleanly instead of premature
+  close/reopen, and `responsesStreamEncoder` to track concurrent open tool items
+  by `ToolIndex`.
+- **Anthropic `tool_result` multimodal arrays**: parsed image sub-blocks nested
+  inside `tool_result.content` arrays into IR `KImage` parts.
+
+### Large-Context Performance (32K-2M Tokens) & Runtime Fixes
+
+- **Single-pass JSON request building**: eliminated double/triple JSON
+  serialization in `buildChat`, `buildAnthropic`, and `buildResponses` via typed
+  output structs (`cwOutReq`/`aOutReq`/`rOutReq`), reducing 2M `chat->anthropic`
+  allocation amplification from `~12.7x` down to `4.03x`.
+- **O(1) tail `peekModel` & interned SSE `error` event**: added a 4 KiB
+  head+tail fast path in `peekModel` (bringing 2M tail lookup from `9.04 ms` to
+  `4.1-4.7 µs`) and avoided per-event string allocations in `sseScanner`.
+- **Security & retry safety**: prevented leaking client `Authorization`,
+  `x-api-key`, and `x-goog-api-key` headers when `UpstreamAPIKey` is set; stopped
+  retrying upstream calls after HTTP 200 decode/encode errors (`nonRetryableError`);
+  stopped passthrough drain immediately when `w.Write` fails on client disconnect.
+- **Transport, queue & daemon hygiene**: pooled cloned `http.Transport` per
+  gateway and closed idle connections in `Close()`; replaced `progressReader`
+  mutex + ticker goroutine with lock-free atomics and `time.AfterFunc` +
+  `r.WithContext`; shrank waiter queue backing arrays in `lanes`/`keySlotGate`;
+  made `rpmRefused` reachable under sustained saturation with deterministic
+  spread; moved `fileSink` affinity marshaling off-lock, reused `callsSpare`
+  batch buffers, and made oversized log flushes asynchronous via `logFlushCh`;
+  added `http.Server` graceful `SIGINT`/`SIGTERM` shutdown and `ReadHeaderTimeout`
+  in `cmd/quadwire-gw`.
+
+## v0.2.0: 2026-12-24
 
 ### Protocol Fixes
 

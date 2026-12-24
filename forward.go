@@ -29,18 +29,72 @@ type clientError struct{ err error }
 func (e *clientError) Error() string { return e.err.Error() }
 func (e *clientError) Unwrap() error { return e.err }
 
-func writeJSONError(w http.ResponseWriter, status int, errType, msg string) {
-	b, _ := json.Marshal(struct {
-		Error struct {
-			Message string `json:"message"`
-			Type    string `json:"type"`
-		} `json:"error"`
-	}{
-		Error: struct {
-			Message string `json:"message"`
-			Type    string `json:"type"`
-		}{Message: msg, Type: errType},
-	})
+type nonRetryableError struct{ err error }
+
+func (e *nonRetryableError) Error() string { return e.err.Error() }
+func (e *nonRetryableError) Unwrap() error { return e.err }
+
+func geminiErrStatus(status int) string {
+	switch status {
+	case http.StatusBadRequest, http.StatusRequestEntityTooLarge:
+		return "INVALID_ARGUMENT"
+	case http.StatusUnauthorized:
+		return "UNAUTHENTICATED"
+	case http.StatusForbidden:
+		return "PERMISSION_DENIED"
+	case http.StatusNotFound:
+		return "NOT_FOUND"
+	case http.StatusTooManyRequests:
+		return "RESOURCE_EXHAUSTED"
+	default:
+		return "INTERNAL"
+	}
+}
+
+func writeProtoError(w http.ResponseWriter, proto string, status int, errType, msg string) {
+	var b []byte
+	switch proto {
+	case PAnthropic:
+		b, _ = json.Marshal(struct {
+			Type  string `json:"type"`
+			Error struct {
+				Type    string `json:"type"`
+				Message string `json:"message"`
+			} `json:"error"`
+		}{
+			Type: "error",
+			Error: struct {
+				Type    string `json:"type"`
+				Message string `json:"message"`
+			}{Type: errType, Message: msg},
+		})
+	case PGemini:
+		b, _ = json.Marshal(struct {
+			Error struct {
+				Code    int    `json:"code"`
+				Message string `json:"message"`
+				Status  string `json:"status"`
+			} `json:"error"`
+		}{
+			Error: struct {
+				Code    int    `json:"code"`
+				Message string `json:"message"`
+				Status  string `json:"status"`
+			}{Code: status, Message: msg, Status: geminiErrStatus(status)},
+		})
+	default:
+		b, _ = json.Marshal(struct {
+			Error struct {
+				Message string `json:"message"`
+				Type    string `json:"type"`
+			} `json:"error"`
+		}{
+			Error: struct {
+				Message string `json:"message"`
+				Type    string `json:"type"`
+			}{Message: msg, Type: errType},
+		})
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_, _ = w.Write(b)
@@ -90,7 +144,7 @@ func (g *Gateway) keySessions(mux *routeMux, n http.Handler) http.Handler {
 		key := requestKey(r)
 		release, ok := g.sessions.enter(key, r.URL.Query().Get("session") != "")
 		if !ok {
-			writeJSONError(w, http.StatusTooManyRequests, "rate_limit_error", "session limit reached")
+			writeProtoError(w, ProtoOfPath(r.URL.Path), http.StatusTooManyRequests, "rate_limit_error", "session limit reached")
 			return
 		}
 		defer release()
@@ -103,7 +157,7 @@ func (g *Gateway) keySlots(mux *routeMux, n http.Handler) http.Handler {
 		key := requestKey(r)
 		release, ok := g.slots.acquire(r.Context(), key)
 		if !ok {
-			writeJSONError(w, http.StatusTooManyRequests, "rate_limit_error", "concurrency limit reached")
+			writeProtoError(w, ProtoOfPath(r.URL.Path), http.StatusTooManyRequests, "rate_limit_error", "concurrency limit reached")
 			return
 		}
 		defer release() // held until the handler returns: a stream to its end
@@ -161,11 +215,7 @@ func upstreamURL(base, proto, clientPath, rawQuery, model string, stream bool) s
 
 func (g *Gateway) serve(w http.ResponseWriter, r *http.Request, body []byte) {
 	clientProto := ProtoOfPath(r.URL.Path)
-	var meta struct {
-		Model string `json:"model"`
-	}
-	_ = json.Unmarshal(body, &meta)
-	model := meta.Model
+	model := peekModel(body)
 	if model == "" && clientProto == PGemini {
 		model = modelFromGeminiPath(r.URL.Path)
 	}
@@ -196,7 +246,8 @@ func (g *Gateway) serve(w http.ResponseWriter, r *http.Request, body []byte) {
 		if lastErr != nil {
 			var ce *clientError
 			var rr *rpmRefused
-			if errors.As(lastErr, &ce) || errors.As(lastErr, &rr) || r.Context().Err() != nil {
+			var nr *nonRetryableError
+			if errors.As(lastErr, &ce) || errors.As(lastErr, &rr) || errors.As(lastErr, &nr) || r.Context().Err() != nil {
 				break
 			}
 		} else if lastRes != nil && lastRes.StatusCode < 500 && lastRes.StatusCode != http.StatusTooManyRequests {
@@ -210,16 +261,16 @@ func (g *Gateway) serve(w http.ResponseWriter, r *http.Request, body []byte) {
 		var rr *rpmRefused
 		switch {
 		case errors.As(lastErr, &ce):
-			writeJSONError(w, http.StatusBadRequest, "invalid_request_error", ce.Error())
+			writeProtoError(w, clientProto, http.StatusBadRequest, "invalid_request_error", ce.Error())
 		case errors.As(lastErr, &rr):
 			secs := int(rr.RetryAfter().Seconds())
 			if secs < 1 {
 				secs = 1
 			}
 			w.Header().Set("Retry-After", strconv.Itoa(secs))
-			writeJSONError(w, http.StatusTooManyRequests, "rate_limit_error", rr.Error())
+			writeProtoError(w, clientProto, http.StatusTooManyRequests, "rate_limit_error", rr.Error())
 		default:
-			writeJSONError(w, http.StatusBadGateway, "upstream_error", lastErr.Error())
+			writeProtoError(w, clientProto, http.StatusBadGateway, "upstream_error", lastErr.Error())
 		}
 		return
 	}
@@ -246,10 +297,11 @@ func (g *Gateway) attemptOnce(ctx context.Context, w io.Writer, a attempt, body 
 			return nil, err
 		}
 		req.Header.Set("Content-Type", "application/json")
-		for _, hdr := range []string{"Authorization", "x-api-key", "anthropic-version", "x-goog-api-key", "X-Quadwire-Who"} {
-			if v := a.headers.Get(hdr); v != "" {
-				req.Header.Set(hdr, v)
-			}
+		if v := a.headers.Get("anthropic-version"); v != "" {
+			req.Header.Set("anthropic-version", v)
+		}
+		if v := a.headers.Get("X-Quadwire-Who"); v != "" {
+			req.Header.Set("X-Quadwire-Who", v)
 		}
 		if g.upstreamAPIKey != "" {
 			switch a.proto {
@@ -259,6 +311,12 @@ func (g *Gateway) attemptOnce(ctx context.Context, w io.Writer, a attempt, body 
 				req.Header.Set("x-goog-api-key", g.upstreamAPIKey)
 			default:
 				req.Header.Set("Authorization", "Bearer "+g.upstreamAPIKey)
+			}
+		} else {
+			for _, hdr := range []string{"Authorization", "x-api-key", "x-goog-api-key"} {
+				if v := a.headers.Get(hdr); v != "" {
+					req.Header.Set(hdr, v)
+				}
 			}
 		}
 		if a.proto == PAnthropic && req.Header.Get("anthropic-version") == "" {
@@ -338,17 +396,21 @@ func (g *Gateway) attemptOnce(ctx context.Context, w io.Writer, a attempt, body 
 		return res, nil, true, nil
 	}
 
-	upBytes, rerr := io.ReadAll(io.LimitReader(res.Body, maxWholeRespBytes))
+	maxResp := maxWholeRespBytes
+	if g.maxBodyBytes > maxResp {
+		maxResp = g.maxBodyBytes
+	}
+	upBytes, rerr := io.ReadAll(io.LimitReader(res.Body, maxResp))
 	if rerr != nil {
-		return res, nil, false, rerr
+		return res, nil, false, &nonRetryableError{err: rerr}
 	}
 	resp, derr := DecodeWhole(a.proto, upBytes)
 	if derr != nil {
-		return res, nil, false, derr
+		return res, nil, false, &nonRetryableError{err: derr}
 	}
 	out, eerr := EncodeWhole(a.ClientProto, resp)
 	if eerr != nil {
-		return res, nil, false, eerr
+		return res, nil, false, &nonRetryableError{err: eerr}
 	}
 	if rw, ok := w.(http.ResponseWriter); ok {
 		rw.Header().Set("Content-Type", "application/json")
@@ -372,7 +434,9 @@ func copyWithFlush(w io.Writer, up io.Reader) {
 	for {
 		n, err := up.Read(buf)
 		if n > 0 {
-			_, _ = w.Write(buf[:n])
+			if _, werr := w.Write(buf[:n]); werr != nil {
+				return
+			}
 			if fl != nil {
 				fl.Flush()
 			}

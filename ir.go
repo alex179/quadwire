@@ -23,6 +23,50 @@ const (
 	KServerBlock
 )
 
+// ImagePart represents an inline base64 image or remote image URL.
+type ImagePart struct {
+	URL      string // https://... or data:<mime>;base64,...
+	MimeType string // e.g. image/png, image/jpeg
+	Data     string // raw base64 payload when inline
+	Detail   string // optional: auto | low | high
+}
+
+// DataURI formats an inline ImagePart as a data URI or returns URL directly.
+func (img *ImagePart) DataURI() string {
+	if img == nil {
+		return ""
+	}
+	if img.Data != "" {
+		mime := img.MimeType
+		if mime == "" {
+			mime = "image/png"
+		}
+		return "data:" + mime + ";base64," + img.Data
+	}
+	return img.URL
+}
+
+func parseImageURL(u, detail string) *ImagePart {
+	if strings.HasPrefix(u, "data:") {
+		if comma := strings.IndexByte(u, ','); comma > 5 {
+			meta := u[5:comma]
+			if strings.HasSuffix(meta, ";base64") {
+				mime := strings.TrimSuffix(meta, ";base64")
+				if mime == "" {
+					mime = "image/png"
+				}
+				return &ImagePart{
+					URL:      u,
+					MimeType: mime,
+					Data:     u[comma+1:],
+					Detail:   detail,
+				}
+			}
+		}
+	}
+	return &ImagePart{URL: u, Detail: detail}
+}
+
 // ToolCall is a call the assistant made: id, name, raw-JSON arguments.
 type ToolCall struct {
 	ID        string
@@ -30,27 +74,30 @@ type ToolCall struct {
 	Arguments string // raw JSON
 }
 
-// ToolResult is a tool answer: the call id, optional function name, and content.
+// ToolResult is a tool answer: the call id, optional function name, error flag, and content.
 type ToolResult struct {
 	ID      string
 	Name    string
 	Content string
+	IsError bool
 }
 
 // Part is one piece of a message: text, thought, tool call, tool
 // result, image, or an opaque sealed block. Signature/SignedBy record who
 // signed a thinking Part; Sealed/SealedBy record an opaque replay block.
 type Part struct {
-	Kind      Kind
-	Text      string
-	Thought   bool
-	Signature string
-	SignedBy  string // which API signed a thinking Part
-	Sealed    bool   // redacted_thinking / server tool: opaque, replayed as-is
-	SealedBy  string
-	Call      ToolCall
-	Result    ToolResult
-	Images    []string
+	Kind         Kind
+	Text         string
+	Thought      bool
+	Signature    string
+	SignedBy     string // which API signed a thinking Part
+	Sealed       bool   // redacted_thinking / server tool: opaque, replayed as-is
+	SealedBy     string
+	Call         ToolCall
+	Result       ToolResult
+	Image        *ImagePart
+	Images       []string
+	CacheControl json.RawMessage
 }
 
 // Message is one turn: a role and its parts.
@@ -89,26 +136,36 @@ type Request struct {
 	ThinkingLevel     string
 	ResponseMimeType  string
 	IncludeThoughts   bool
-	Temperature       *float64
-	TopP              *float64
-	TopK              *int
-	ParallelToolCalls *bool
-	Stream            bool
-	MaxTokens         int
+	Temperature        *float64
+	TopP               *float64
+	TopK               *int
+	ParallelToolCalls  *bool
+	Seed               *int
+	PresencePenalty    *float64
+	FrequencyPenalty   *float64
+	User               string
+	PreviousResponseID string
+	Store              *bool
+	SafetySettings     json.RawMessage
+	CachedContent      string
+	Stream             bool
+	MaxTokens          int
 }
 
 // Delta is one stream step: a decoded wire frame reduced to what the IR
 // keeps, so any decoder can feed any encoder.
 type Delta struct {
-	Kind      Kind
-	Text      string
-	ToolIndex int
-	ToolID    string
-	ToolName  string
-	ArgsDelta string
-	Finish    string
-	Usage     *Usage
-	Done      bool
+	Kind           Kind
+	Text           string
+	SignatureDelta string
+	SignedBy       string
+	ToolIndex      int
+	ToolID         string
+	ToolName       string
+	ArgsDelta      string
+	Finish         string
+	Usage          *Usage
+	Done           bool
 }
 
 // Usage is the union of the four protocols' usage fields with the

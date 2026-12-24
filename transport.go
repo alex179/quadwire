@@ -34,22 +34,19 @@ func (e errUploadStalled) Error() string {
 }
 
 type progressReader struct {
-	r    io.Reader
-	mu   sync.Mutex
-	last time.Time
-	done bool
+	r        io.Reader
+	lastNano atomic.Int64
+	done     atomic.Bool
 }
 
 func (p *progressReader) Read(b []byte) (int, error) {
 	n, err := p.r.Read(b)
-	p.mu.Lock()
 	if n > 0 {
-		p.last = time.Now()
+		p.lastNano.Store(time.Now().UnixNano())
 	}
 	if err == io.EOF {
-		p.done = true
+		p.done.Store(true)
 	}
-	p.mu.Unlock()
 	return n, err
 }
 
@@ -61,12 +58,18 @@ func (p *progressReader) Close() error {
 }
 
 func (p *progressReader) idle() time.Duration {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.done || p.last.IsZero() {
+	if p.done.Load() {
 		return 0
 	}
-	return time.Since(p.last)
+	last := p.lastNano.Load()
+	if last == 0 {
+		return 0
+	}
+	d := time.Since(time.Unix(0, last))
+	if d < 0 {
+		return 0
+	}
+	return d
 }
 
 type stallGuard struct {
@@ -79,34 +82,42 @@ func (g *stallGuard) RoundTrip(r *http.Request) (*http.Response, error) {
 		return g.next.RoundTrip(r)
 	}
 	origCtx := r.Context()
-	pr := &progressReader{r: r.Body, last: time.Now()}
+	pr := &progressReader{r: r.Body}
+	pr.lastNano.Store(time.Now().UnixNano())
 	ctx, cancel := context.WithCancel(origCtx)
 	defer cancel()
-	attemptReq := r.Clone(ctx)
+	attemptReq := r.WithContext(ctx)
 	attemptReq.Body = pr
 
 	var stalled atomic.Bool
-	done := make(chan struct{})
-	defer close(done)
-	tickPeriod := g.stall / 3
-	if tickPeriod <= 0 {
-		tickPeriod = time.Millisecond
-	}
-	go func() {
-		t := time.NewTicker(tickPeriod)
-		defer t.Stop()
-		for {
-			select {
-			case <-done:
-				return
-			case <-t.C:
-				if pr.idle() >= g.stall {
-					stalled.Store(true)
-					cancel()
-					return
-				}
-			}
+	var timerMu sync.Mutex
+	var finished bool
+	var timer *time.Timer
+	var checkStall func()
+	checkStall = func() {
+		timerMu.Lock()
+		defer timerMu.Unlock()
+		if finished {
+			return
 		}
+		idle := pr.idle()
+		if idle >= g.stall {
+			stalled.Store(true)
+			cancel()
+			return
+		}
+		rem := g.stall - idle
+		if rem <= 0 {
+			rem = time.Millisecond
+		}
+		timer.Reset(rem)
+	}
+	timer = time.AfterFunc(g.stall, checkStall)
+	defer func() {
+		timerMu.Lock()
+		finished = true
+		timer.Stop()
+		timerMu.Unlock()
 	}()
 
 	res, err := g.next.RoundTrip(attemptReq)
@@ -184,6 +195,7 @@ func (t *codexSocket) RoundTrip(r *http.Request) (*http.Response, error) {
 type rpmTransport struct {
 	next    roundTripper
 	windows map[string]*rpmWindow
+	jitter  atomic.Uint64
 }
 
 func (t *rpmTransport) RoundTrip(r *http.Request) (*http.Response, error) {
@@ -196,6 +208,7 @@ func (t *rpmTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 		return t.next.RoundTrip(r)
 	}
 
+	waitStart := time.Now()
 	var reservedAt time.Time
 	for {
 		now := time.Now()
@@ -204,11 +217,15 @@ func (t *rpmTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 			reservedAt = now
 			break
 		}
-		if retryAfter > w.longest {
+		if retryAfter > w.longest || time.Since(waitStart)+retryAfter > w.longest {
 			return nil, &rpmRefused{retryAfter: retryAfter}
 		}
 		if retryAfter <= 0 {
 			retryAfter = time.Millisecond
+		}
+		spread := time.Duration(t.jitter.Add(1)%16) * time.Millisecond
+		if retryAfter+spread <= w.longest && time.Since(waitStart)+retryAfter+spread <= w.longest {
+			retryAfter += spread
 		}
 		timer := time.NewTimer(retryAfter)
 		select {

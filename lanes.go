@@ -81,11 +81,25 @@ func (l *lanes) take(ctx context.Context, who string) (func(), bool) {
 	}
 }
 
+func popWaiter(q []chan struct{}) (chan struct{}, []chan struct{}) {
+	w := q[0]
+	q[0] = nil
+	q = q[1:]
+	if len(q) == 0 {
+		return w, nil
+	}
+	if cap(q) > 64 && len(q)*4 < cap(q) {
+		shrunk := make([]chan struct{}, len(q))
+		copy(shrunk, q)
+		q = shrunk
+	}
+	return w, q
+}
+
 func (l *lanes) wakeLocked(ln *lane) {
 	if len(ln.waiters) > 0 && ln.out < ln.limit {
-		w := ln.waiters[0]
-		ln.waiters[0] = nil
-		ln.waiters = ln.waiters[1:]
+		var w chan struct{}
+		w, ln.waiters = popWaiter(ln.waiters)
 		ln.out++
 		close(w)
 	}
@@ -193,12 +207,12 @@ func (g *keySlotGate) acquire(ctx context.Context, key string) (func(), bool) {
 func (g *keySlotGate) wake(key string) {
 	if q := g.waiters[key]; len(q) > 0 && g.out[key] < g.capFor(key) {
 		g.out[key]++
-		w := q[0]
-		q[0] = nil
-		if len(q) == 1 {
+		var w chan struct{}
+		w, q = popWaiter(q)
+		if len(q) == 0 {
 			delete(g.waiters, key)
 		} else {
-			g.waiters[key] = q[1:]
+			g.waiters[key] = q
 		}
 		close(w)
 	}

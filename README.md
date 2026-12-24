@@ -41,12 +41,6 @@ defer g.Close()
 http.Handle("/v1/", g)
 ```
 
-A request for `/v1/chat/completions` targeting an Anthropic upstream is
-translated end to end: the client wire is parsed into the IR, built onto the
-upstream wire, and streamed back incrementally via `TranslateStream` as the
-upstream generates tokens. A same-protocol request passes through byte for
-byte while `usageSniffer` inspects usage lines without buffering the stream.
-
 ## Protocol API
 
 | Function | Description |
@@ -58,40 +52,65 @@ byte while `usageSniffer` inspects usage lines without buffering the stream.
 | `TranslateStream(src, dst, r, w)` | Incremental streaming cross-protocol translation |
 | `DecodeWhole(proto, body)` | Non-stream wire reply -> `*Resp` |
 | `EncodeWhole(proto, resp)` | `*Resp` -> non-stream wire reply |
-| `Sniff(proto, bytes)` | Extract `*Usage` from raw stream bytes |
+| `Sniff(proto, bytes)` | Zero-buffer line-level `*Usage` extraction |
 
 `proto` is one of `PChat`, `PAnthropic`, `PGemini`, `PResponses`.
 
-## Mesh
+## Cross-Protocol Feature Coverage
 
-All 16 directed edges (`4 sources x 4 targets`) are verified across system
-prompts, user text, tool calls, tool results, thinking text, and same-vendor
-thinking signatures (cross-vendor thinking signatures are stripped to satisfy
-upstream validation).
+- **Messages & Multimodal**: system/developer prompts, user/assistant/tool turns,
+  inline base64 and remote URL images (`ImagePart`), parallel tool calls, and
+  tool results (`IsError` and `CacheControl` on Anthropic).
+- **Sampling & Provider Controls**: `seed`, `presence_penalty`,
+  `frequency_penalty`, `user` (Chat/Responses/Gemini), `safetySettings` /
+  `cachedContent` (Gemini), `previous_response_id` / `store` (Responses).
+- **Structured Outputs**: cross-translation between Chat `response_format`,
+  Anthropic `output_config.format`, Responses `text.format`, and Gemini
+  `responseMimeType` + `responseSchema`.
+- **Tool Choice & Stop Sequences**: `auto`, `none`, `required`/`any`, and
+  named-function choice across all four protocols (including Gemini
+  `toolConfig.functionCallingConfig`); string stop normalized to array for
+  Anthropic/Gemini.
+- **Reasoning & Streaming Signatures**: effort <-> thinking budget/level
+  mapping, streaming `signature_delta` / `thoughtSignature` preservation on
+  same-vendor edges with automatic cross-vendor stripping, `reasoning_tokens`
+  tracking, and Responses `response.completed.output` item aggregation.
+- **Protocol-Native Errors**: gateway 400/413/429/502 errors rendered in the
+  caller's native protocol JSON envelope.
+- **Full 16-Edge Mesh**:
+  - Request mesh: 176/176 checks across all 16 directed edges (`4 x 4`).
+  - Stream mesh: 16/16 edges via `TranslateStream`.
+  - Parallel tool & signature stream mesh: 16/16 edges pass.
+  - Whole-reply mesh: 16/16 edges via `EncodeWhole` / `DecodeWhole`.
 
-## Runtime
+## Runtime & Performance
 
-- **Handler**: pre-built in `NewGateway` with `http.MaxBytesReader` protection
-  (default 32 MiB via `Options.MaxBodyBytes`).
-- **Key slots & sessions**: FIFO slot queue with `defaultCap` fallback and
-  cancellation handoff; `MaxSessions` enforced uniformly across regular and
-  socket requests.
-- **RPM windows**: O(1) fixed-capacity ring buffer (`60s + 1s` slack) keyed on
-  `X-Quadwire-Who` with `Options.ProviderName` / host fallback.
-- **Stall guard**: monitors request body upload progress (`Options.Stall`,
-  default 90s), stops once `io.EOF` is reached so slow reasoning TTFT is not
-  killed, and retries once with a fresh context when `GetBody` is available.
-- **Fact writer**: coalesced `affinity.json`, NDJSON `calls.ndjson`, and
-  `log-v1.bin` flushed asynchronously and drained cleanly on `(*Gateway).Close()`.
+- **Zero-copy SSE & direct JSON encoding**: `sseScanner` uses `ReadSlice('\n')`
+  on pooled 32 KiB readers; `chatStreamEncoder`, `anthropicStreamEncoder`,
+  `geminiStreamEncoder`, and `responsesStreamEncoder` write delta JSON frames
+  via stack-buffered `appendJSONString` (`0 allocs/op`) without reflection
+  (`~3.0 allocs/token` in 1000-token `TranslateStream`, `123–167 MB/s`).
+- **O(1) sniffing & fast top-level model peek**: `usageSniffer` inspects lines
+  in place (20,000-chunk stream yields `0 KB` retained heap delta; 500-chunk
+  sniff takes 4-8 allocations at `561-890 MB/s`); `peekModel` uses 4 KiB
+  head/tail fast windows with full depth-tracked fallback (`208.4 ns` on 1M
+  head, `4.10 µs` on 2M tail).
+- **Single-pass request building**: `buildChat`, `buildAnthropic`, and
+  `buildResponses` serialize typed output structs in one `json.Marshal` pass
+  (eliminating intermediate `json.RawMessage` marshaling, holding 2M-token
+  `chat->anthropic` amplification to `4.03x`).
+- **Interleaved parallel tool streaming**: `anthropicStreamEncoder` and
+  `responsesStreamEncoder` track multiple concurrent `ToolIndex` streams
+  without splitting arguments or corrupting `ToolIndex`.
+- **Non-blocking `fileSink`**: `Record` enqueues raw value structs with zero
+  JSON marshaling on the request hot path and flushes NDJSON asynchronously
+  (10,000/10,000 lines persisted cleanly under 20-goroutine concurrent load).
 
 ## Run the standalone server
 
 ```
 go run ./cmd/quadwire-gw -addr 127.0.0.1:8080 -upstream https://api.openai.com -proto chat
 ```
-
-Flags: `-addr`, `-upstream`, `-proto`, `-facts`, `-key-concurrency`,
-`-max-sessions`, `-rpm`.
 
 ## License
 

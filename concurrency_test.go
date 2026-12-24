@@ -642,3 +642,186 @@ func (f writerFn) Write(p []byte) (int, error) { return f.w.Write(p) }
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestUpstreamAPIKeyDoesNotLeakClientAuth(t *testing.T) {
+	for _, proto := range []string{PAnthropic, PChat} {
+		var gotHdr http.Header
+		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotHdr = r.Header.Clone()
+			w.Header().Set("Content-Type", "application/json")
+			if proto == PAnthropic {
+				_, _ = w.Write([]byte(`{"id":"m1","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn"}`))
+			} else {
+				_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]}`))
+			}
+		}))
+		g := NewGateway(Options{
+			BaseURL:        up.URL,
+			UpstreamProto:  proto,
+			UpstreamAPIKey: "real-secret",
+			FactSink:       nopSink{},
+		})
+		req, _ := http.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"m","messages":[{"role":"user","content":"hi"}]}`))
+		req.Header.Set("Authorization", "Bearer client-secret")
+		req.Header.Set("x-api-key", "client-anth")
+		req.Header.Set("x-goog-api-key", "client-gem")
+		req.Header.Set("anthropic-version", "2023-06-01")
+		req.Header.Set("X-Quadwire-Who", "tenant-1")
+
+		rec := httptest.NewRecorder()
+		g.ServeHTTP(rec, req)
+		_ = g.Close()
+		up.Close()
+
+		if proto == PAnthropic {
+			if gotHdr.Get("x-api-key") != "real-secret" || gotHdr.Get("Authorization") != "" || gotHdr.Get("x-goog-api-key") != "" {
+				t.Fatalf("anthropic auth headers leaked: %v", gotHdr)
+			}
+		} else {
+			if gotHdr.Get("Authorization") != "Bearer real-secret" || gotHdr.Get("x-api-key") != "" || gotHdr.Get("x-goog-api-key") != "" {
+				t.Fatalf("chat auth headers leaked: %v", gotHdr)
+			}
+		}
+		if gotHdr.Get("anthropic-version") != "2023-06-01" || gotHdr.Get("X-Quadwire-Who") != "tenant-1" {
+			t.Fatalf("metadata headers dropped: %v", gotHdr)
+		}
+	}
+}
+
+type failOnSecondWrite struct{ writes int }
+
+func (w *failOnSecondWrite) Write(p []byte) (int, error) {
+	w.writes++
+	if w.writes >= 2 {
+		return 0, errors.New("broken pipe")
+	}
+	return len(p), nil
+}
+
+type countingReader struct{ reads int }
+
+func (r *countingReader) Read(p []byte) (int, error) {
+	r.reads++
+	if r.reads > 10 {
+		return 0, io.EOF
+	}
+	copy(p, "data: chunk\n\n")
+	return 13, nil
+}
+
+func TestClientDisconnectStopsPassthroughDrain(t *testing.T) {
+	w := &failOnSecondWrite{}
+	r := &countingReader{}
+	copyWithFlush(w, r)
+	if r.reads != 2 {
+		t.Fatalf("expected copyWithFlush to stop on second write error, got %d reads", r.reads)
+	}
+}
+
+func TestNoRetryAfterUpstream200DecodeError(t *testing.T) {
+	var hits atomic.Int32
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{not-valid-json`))
+	}))
+	defer up.Close()
+
+	g := NewGateway(Options{BaseURL: up.URL, UpstreamProto: PAnthropic, FactSink: nopSink{}})
+	defer g.Close()
+
+	req, _ := http.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"m","messages":[{"role":"user","content":"hi"}]}`))
+	rec := httptest.NewRecorder()
+	g.ServeHTTP(rec, req)
+	if hits.Load() != 1 {
+		t.Fatalf("expected 1 attempt after HTTP 200 decode error, got %d", hits.Load())
+	}
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502 on upstream decode error, got %d", rec.Code)
+	}
+}
+
+func TestKeySlotGateQueueNoSliceLeak(t *testing.T) {
+	g := newKeySlotGate()
+	g.defaultCap = 1
+
+	rel0, ok := g.acquire(context.Background(), "k")
+	if !ok {
+		t.Fatal("initial acquire failed")
+	}
+
+	const total = 128
+	releases := make(chan func(), total)
+	var wg sync.WaitGroup
+	for range total {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			rel, ok := g.acquire(context.Background(), "k")
+			if ok {
+				releases <- rel
+			}
+		}()
+	}
+
+	for {
+		g.mu.Lock()
+		n := len(g.waiters["k"])
+		g.mu.Unlock()
+		if n == total {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	rel0()
+	sawShrunk := false
+	for range total {
+		rel := <-releases
+		g.mu.Lock()
+		q := g.waiters["k"]
+		if len(q) > 0 && len(q) < 16 && cap(q) <= 64 {
+			sawShrunk = true
+		}
+		g.mu.Unlock()
+		rel()
+	}
+	wg.Wait()
+	if !sawShrunk {
+		t.Fatal("waiter queue never shrank backing array below 64 while draining")
+	}
+	g.mu.Lock()
+	_, exists := g.waiters["k"]
+	g.mu.Unlock()
+	if exists {
+		t.Fatal("waiters map entry not deleted after drain")
+	}
+}
+
+func TestRPMRefusedReachable(t *testing.T) {
+	w := &rpmWindow{
+		ring:    make([]time.Time, 1),
+		limit:   1,
+		slack:   time.Second,
+		longest: 200 * time.Millisecond,
+	}
+	rt := &rpmTransport{
+		next: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{}`))}, nil
+		}),
+		windows: map[string]*rpmWindow{"k": w},
+	}
+	req1, _ := http.NewRequest(http.MethodPost, "http://x/v1/chat/completions", nil)
+	req1.Header.Set("X-Quadwire-Who", "k")
+	if _, err := rt.RoundTrip(req1); err != nil {
+		t.Fatalf("first request failed: %v", err)
+	}
+
+	req2, _ := http.NewRequest(http.MethodPost, "http://x/v1/chat/completions", nil)
+	req2.Header.Set("X-Quadwire-Who", "k")
+	_, err := rt.RoundTrip(req2)
+	var rr *rpmRefused
+	if !errors.As(err, &rr) {
+		t.Fatalf("expected *rpmRefused, got %v", err)
+	}
+}

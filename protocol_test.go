@@ -594,3 +594,398 @@ func TestSSENoSpace(t *testing.T) {
 		t.Fatalf("responses no-space SSE failed: %+v", ds)
 	}
 }
+
+func TestMultimodalImagesAllProtocols(t *testing.T) {
+	// URL image round-trip across Chat, Anthropic, Gemini, Responses
+	urlReq := &Request{
+		Model: "m",
+		Messages: []Message{{
+			Role: "user",
+			Parts: []Part{
+				{Kind: KText, Text: "describe"},
+				{Kind: KImage, Image: &ImagePart{URL: "https://example.com/cat.png", MimeType: "image/png", Detail: "high"}},
+			},
+		}},
+	}
+	for _, p := range protos() {
+		wire, err := Build(p, urlReq)
+		if err != nil {
+			t.Fatalf("build URL image %s: %v", p, err)
+		}
+		parsed, err := Parse(p, wire)
+		if err != nil {
+			t.Fatalf("parse URL image %s: %v", p, err)
+		}
+		img := meshFind(parsed, KImage)
+		if img == nil || img.Image == nil || img.Image.URL != "https://example.com/cat.png" {
+			t.Fatalf("%s URL image lost: %+v (wire: %s)", p, img, wire)
+		}
+	}
+
+	// Base64 image round-trip across all 4 protocols
+	b64Req := &Request{
+		Model: "m",
+		Messages: []Message{{
+			Role: "user",
+			Parts: []Part{
+				{Kind: KText, Text: "what is this"},
+				{Kind: KImage, Image: &ImagePart{MimeType: "image/jpeg", Data: "/9j/4AAQ"}},
+			},
+		}},
+	}
+	for _, p := range protos() {
+		wire, err := Build(p, b64Req)
+		if err != nil {
+			t.Fatalf("build base64 image %s: %v", p, err)
+		}
+		parsed, err := Parse(p, wire)
+		if err != nil {
+			t.Fatalf("parse base64 image %s: %v", p, err)
+		}
+		img := meshFind(parsed, KImage)
+		if img == nil || img.Image == nil || img.Image.Data != "/9j/4AAQ" || img.Image.MimeType != "image/jpeg" {
+			t.Fatalf("%s base64 image lost: %+v (wire: %s)", p, img, wire)
+		}
+	}
+}
+
+func TestStructuredOutputCrossProtocol(t *testing.T) {
+	// json_schema from Chat translates into Anthropic, Gemini, and Responses
+	chatSchema := []byte(`{"model":"m","messages":[{"role":"user","content":"hi"}],"response_format":{"type":"json_schema","json_schema":{"name":"person","strict":true,"schema":{"type":"object","properties":{"name":{"type":"string"}}}}}}`)
+	req, err := Parse(PChat, chatSchema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, dst := range protos() {
+		wire, err := Build(dst, req)
+		if err != nil {
+			t.Fatalf("build schema %s: %v", dst, err)
+		}
+		req2, err := Parse(dst, wire)
+		if err != nil {
+			t.Fatalf("parse schema %s: %v", dst, err)
+		}
+		spec := extractSchemaSpec(req2)
+		if spec == nil || spec.Kind != "json_schema" || !strings.Contains(string(spec.Schema), `"person"`) && !strings.Contains(string(spec.Schema), `"properties"`) {
+			t.Fatalf("%s lost structured schema: %+v (wire: %s)", dst, spec, wire)
+		}
+	}
+
+	// json_object from Chat translates to Gemini application/json
+	chatObj := []byte(`{"model":"m","messages":[{"role":"user","content":"hi"}],"response_format":{"type":"json_object"}}`)
+	reqObj, _ := Parse(PChat, chatObj)
+	gemWire, _ := Build(PGemini, reqObj)
+	gemParsed, _ := Parse(PGemini, gemWire)
+	if gemParsed.ResponseMimeType != "application/json" {
+		t.Fatalf("gemini json_object mime lost: %s", gemWire)
+	}
+}
+
+func TestToolChoiceAllProtocols(t *testing.T) {
+	cases := []any{
+		"auto",
+		"none",
+		"required",
+		map[string]any{"type": "function", "function": map[string]any{"name": "lookup"}},
+	}
+	for _, tc := range cases {
+		wantIntent, wantName := toolChoiceIntent(tc)
+		req := &Request{
+			Model:      "m",
+			Messages:   []Message{{Role: "user", Parts: []Part{{Kind: KText, Text: "hi"}}}},
+			Tools:      []Tool{{Name: "lookup", Schema: json.RawMessage(`{"type":"object"}`)}},
+			ToolChoice: tc,
+		}
+		for _, p := range protos() {
+			wire, err := Build(p, req)
+			if err != nil {
+				t.Fatalf("%s build tool_choice: %v", p, err)
+			}
+			parsed, err := Parse(p, wire)
+			if err != nil {
+				t.Fatalf("%s parse tool_choice: %v", p, err)
+			}
+			gotIntent, gotName := toolChoiceIntent(parsed.ToolChoice)
+			if gotIntent != wantIntent || gotName != wantName {
+				t.Fatalf("%s tool_choice mismatch: got (%q,%q) want (%q,%q)\nwire: %s", p, gotIntent, gotName, wantIntent, wantName, wire)
+			}
+		}
+	}
+}
+
+func TestStopReasoningAndToolError(t *testing.T) {
+	// String stop normalized to array for Anthropic & Gemini
+	req := &Request{
+		Model:     "m",
+		Reasoning: "high",
+		Stop:      json.RawMessage(`"END"`),
+		Messages:  []Message{{Role: "user", Parts: []Part{{Kind: KText, Text: "hi"}}}},
+	}
+	anthWire, _ := Build(PAnthropic, req)
+	anthParsed, _ := Parse(PAnthropic, anthWire)
+	if string(anthParsed.Stop) != `["END"]` || anthParsed.ThinkingBudget != 16384 || anthParsed.MaxTokens <= 16384 {
+		t.Fatalf("anthropic stop/budget mismatch: stop=%s budget=%d max=%d", anthParsed.Stop, anthParsed.ThinkingBudget, anthParsed.MaxTokens)
+	}
+	gemWire, _ := Build(PGemini, req)
+	gemParsed, _ := Parse(PGemini, gemWire)
+	if string(gemParsed.Stop) != `["END"]` || gemParsed.ThinkingLevel != "high" {
+		t.Fatalf("gemini stop/thinkingLevel mismatch: stop=%s level=%q", gemParsed.Stop, gemParsed.ThinkingLevel)
+	}
+
+	// ToolResult.IsError & CacheControl round-trip on Anthropic
+	errReq := &Request{
+		Model:  "claude",
+		System: []Part{{Kind: KText, Text: "sys", CacheControl: json.RawMessage(`{"type":"ephemeral"}`)}},
+		Messages: []Message{
+			{Role: "user", Parts: []Part{{Kind: KToolResult, Result: ToolResult{ID: "t1", Content: "boom", IsError: true}}}},
+		},
+	}
+	b, _ := Build(PAnthropic, errReq)
+	p, _ := Parse(PAnthropic, b)
+	if len(p.System) != 1 || string(p.System[0].CacheControl) != `{"type":"ephemeral"}` {
+		t.Fatalf("cache_control lost: %+v", p.System)
+	}
+	if !p.Messages[0].Parts[0].Result.IsError {
+		t.Fatalf("is_error lost: %+v", p.Messages[0].Parts[0].Result)
+	}
+}
+
+func TestChatGeminiSamplingAndNativeFields(t *testing.T) {
+	seed := 42
+	pp := 0.25
+	fp := 0.5
+	req := &Request{
+		Model:            "m",
+		Seed:             &seed,
+		PresencePenalty:  &pp,
+		FrequencyPenalty: &fp,
+		User:             "u1",
+		Messages:         []Message{{Role: "user", Parts: []Part{{Kind: KText, Text: "hi"}}}},
+	}
+	chatWire, err := Build(PChat, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqChat, err := Parse(PChat, chatWire)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reqChat.Seed == nil || *reqChat.Seed != 42 || reqChat.PresencePenalty == nil || *reqChat.PresencePenalty != 0.25 || reqChat.User != "u1" {
+		t.Fatalf("chat sampling/user lost: %+v", reqChat)
+	}
+
+	gemWire, err := Build(PGemini, reqChat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqGem, err := Parse(PGemini, gemWire)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reqGem.Seed == nil || *reqGem.Seed != 42 || reqGem.FrequencyPenalty == nil || *reqGem.FrequencyPenalty != 0.5 {
+		t.Fatalf("gemini sampling lost: %+v", reqGem)
+	}
+
+	// Gemini safetySettings + cachedContent round-trip
+	gemNative := []byte(`{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"cachedContent":"cachedContents/c1","safetySettings":[{"category":"HARM_CATEGORY_HATE_SPEECH","threshold":"BLOCK_NONE"}]}`)
+	gn, err := Parse(PGemini, gemNative)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gnOut, _ := Build(PGemini, gn)
+	if !strings.Contains(string(gnOut), "cachedContents/c1") || !strings.Contains(string(gnOut), "HARM_CATEGORY_HATE_SPEECH") {
+		t.Fatalf("gemini native fields lost: %s", gnOut)
+	}
+
+	// Responses previous_response_id, store, reasoning_tokens, and completed.output
+	storeFalse := false
+	rWire, _ := Build(PResponses, &Request{
+		Model:              "m",
+		PreviousResponseID: "resp_prev",
+		Store:              &storeFalse,
+		User:               "u2",
+		Messages:           []Message{{Role: "user", Parts: []Part{{Kind: KText, Text: "hi"}}}},
+	})
+	rParsed, _ := Parse(PResponses, rWire)
+	if rParsed.PreviousResponseID != "resp_prev" || rParsed.Store == nil || *rParsed.Store || rParsed.User != "u2" {
+		t.Fatalf("responses native fields lost: %+v", rParsed)
+	}
+	rStream, err := EncodeStream(PResponses, []Delta{
+		{Kind: KText, Text: "hi"},
+		{Finish: "stop"},
+		{Usage: &Usage{Prompt: 5, Completion: 9, Reasoning: 4, Counted: true}},
+		{Done: true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(rStream), `"reasoning_tokens":4`) || !strings.Contains(string(rStream), `"output":[`) {
+		t.Fatalf("responses completed output or reasoning_tokens missing: %s", rStream)
+	}
+	sniffU := Sniff(PResponses, rStream)
+	if sniffU == nil || sniffU.Reasoning != 4 {
+		t.Fatalf("responses sniff reasoning_tokens lost: %+v", sniffU)
+	}
+}
+
+func TestProtoNativeGatewayErrors(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer up.Close()
+
+	g := NewGateway(Options{BaseURL: up.URL, MaxBodyBytes: 16, FactSink: nopSink{}})
+	defer g.Close()
+
+	// Anthropic 413 -> {"type":"error","error":{"type":...}}
+	reqAnth, _ := http.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"model":"m","messages":[{"role":"user","content":"too long payload"}]}`))
+	recAnth := httptest.NewRecorder()
+	g.ServeHTTP(recAnth, reqAnth)
+	if recAnth.Code != http.StatusRequestEntityTooLarge || !strings.Contains(recAnth.Body.String(), `"type":"error"`) {
+		t.Fatalf("anthropic error format wrong: %d %s", recAnth.Code, recAnth.Body.String())
+	}
+
+	// Gemini 413 -> {"error":{"code":413,"status":"INVALID_ARGUMENT"}}
+	reqGem, _ := http.NewRequest(http.MethodPost, "/v1beta/models/gemini:generateContent", strings.NewReader(`{"contents":[{"parts":[{"text":"too long payload"}]}]}`))
+	recGem := httptest.NewRecorder()
+	g.ServeHTTP(recGem, reqGem)
+	if recGem.Code != http.StatusRequestEntityTooLarge || !strings.Contains(recGem.Body.String(), `"status":"INVALID_ARGUMENT"`) {
+		t.Fatalf("gemini error format wrong: %d %s", recGem.Code, recGem.Body.String())
+	}
+}
+
+func TestAppendJSONStringEdgeCases(t *testing.T) {
+	samples := []string{
+		"",
+		"simple ascii",
+		"quotes \"here\" and \\backslash\\",
+		"ctrl \x00 \x01 \b \f \n \r \t \x1f",
+		"unicode 中文 🚀 café",
+		"line sep \u2028 para sep \u2029",
+		string([]byte{0xff, 0xfe, 'a'}),
+	}
+	for _, s := range samples {
+		got := appendJSONString(nil, s)
+		if !json.Valid(got) {
+			t.Fatalf("appendJSONString produced invalid JSON for %q: %s", s, got)
+		}
+		var decoded string
+		if err := json.Unmarshal(got, &decoded); err != nil {
+			t.Fatalf("unmarshal failed for %q (%s): %v", s, got, err)
+		}
+		wantBytes, _ := json.Marshal(s)
+		var wantDecoded string
+		_ = json.Unmarshal(wantBytes, &wantDecoded)
+		if decoded != wantDecoded {
+			t.Fatalf("decoded mismatch for %q: got %q want %q", s, decoded, wantDecoded)
+		}
+	}
+}
+
+func TestInterleavedParallelToolCalls(t *testing.T) {
+	deltas := []Delta{
+		{Kind: KToolCall, ToolIndex: 0, ToolID: "call_0", ToolName: "weather", ArgsDelta: `{"city":`},
+		{Kind: KToolCall, ToolIndex: 1, ToolID: "call_1", ToolName: "stock", ArgsDelta: `{"sym":`},
+		{Kind: KToolCall, ToolIndex: 0, ArgsDelta: `"NYC"}`},
+		{Kind: KToolCall, ToolIndex: 1, ArgsDelta: `"NVDA"}`},
+		{Finish: "tool_calls"},
+		{Done: true},
+	}
+	for _, p := range protos() {
+		raw, err := EncodeStream(p, deltas)
+		if err != nil {
+			t.Fatalf("encode %s: %v", p, err)
+		}
+		gotDeltas, err := DecodeStream(p, raw)
+		if err != nil {
+			t.Fatalf("decode %s: %v", p, err)
+		}
+		byIdx := map[int]*ToolCall{}
+		for _, d := range gotDeltas {
+			if d.Kind != KToolCall {
+				continue
+			}
+			tc := byIdx[d.ToolIndex]
+			if tc == nil {
+				tc = &ToolCall{}
+				byIdx[d.ToolIndex] = tc
+			}
+			if d.ToolID != "" {
+				tc.ID = d.ToolID
+			}
+			if d.ToolName != "" {
+				tc.Name = d.ToolName
+			}
+			tc.Arguments += d.ArgsDelta
+		}
+		if len(byIdx) != 2 {
+			t.Fatalf("%s expected 2 distinct tool calls, got %d (%+v)\nwire:\n%s", p, len(byIdx), byIdx, raw)
+		}
+		byID := map[string]ToolCall{}
+		for _, tc := range byIdx {
+			byID[tc.ID] = *tc
+		}
+		if byID["call_0"].Name != "weather" || byID["call_0"].Arguments != `{"city":"NYC"}` {
+			t.Fatalf("%s call_0 corrupted: %+v\nwire:\n%s", p, byID["call_0"], raw)
+		}
+		if byID["call_1"].Name != "stock" || byID["call_1"].Arguments != `{"sym":"NVDA"}` {
+			t.Fatalf("%s call_1 corrupted: %+v\nwire:\n%s", p, byID["call_1"], raw)
+		}
+	}
+}
+
+func TestAnthropicToolResultWithImage(t *testing.T) {
+	wire := []byte(`{
+		"model":"claude-sonnet",
+		"max_tokens":1024,
+		"messages":[{
+			"role":"user",
+			"content":[{
+				"type":"tool_result",
+				"tool_use_id":"toolu_1",
+				"is_error":true,
+				"content":[
+					{"type":"text","text":"screen: "},
+					{"type":"text","text":"ok"},
+					{"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw=="}}
+				]
+			}]
+		}]
+	}`)
+	req, err := Parse(PAnthropic, wire)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resPart := meshFind(req, KToolResult)
+	if resPart == nil || resPart.Result.ID != "toolu_1" || !resPart.Result.IsError || resPart.Result.Content != "screen: ok" {
+		t.Fatalf("tool_result parsed incorrectly: %+v", resPart)
+	}
+	imgPart := meshFind(req, KImage)
+	if imgPart == nil || imgPart.Image == nil || imgPart.Image.MimeType != "image/png" || imgPart.Image.Data != "iVBORw==" {
+		t.Fatalf("tool_result image lost: %+v", imgPart)
+	}
+}
+
+func TestPeekModelTailAndMiddle(t *testing.T) {
+	pad := strings.Repeat("x", 8192)
+	// Top-level model after 4KB messages (tail fast path)
+	tailBody := []byte(`{"messages":[{"role":"user","content":"` + pad + `","nested":{"model":"wrong"}}],"model":"tail-m"}`)
+	if got := peekModel(tailBody); got != "tail-m" {
+		t.Fatalf("tail peekModel = %q, want tail-m", got)
+	}
+	// Top-level model in the middle (outside both 4KB head and tail windows)
+	midBody := []byte(`{"messages":[{"role":"user","content":"` + pad + `"}],"model":"mid-m","tools":[{"type":"function","function":{"name":"f","description":"` + pad + `"}}]}`)
+	if got := peekModel(midBody); got != "mid-m" {
+		t.Fatalf("middle peekModel = %q, want mid-m", got)
+	}
+	// Nested model only must not leak as top-level model
+	nestedOnly := []byte(`{"messages":[{"role":"user","content":"` + pad + `","extra":{"model":"fake"}}],"tools":[{"name":"t","description":"` + pad + `"}]}`)
+	if got := peekModel(nestedOnly); got != "" {
+		t.Fatalf("nested-only peekModel = %q, want empty", got)
+	}
+	// Long escaped string at tail spanning before 4KB tail boundary
+	escTail := []byte(`{"model":"esc-mid","messages":[{"role":"user","content":"` + strings.Repeat(`\"`+pad, 2) + `"}]}`)
+	if got := peekModel(escTail); got != "esc-mid" {
+		t.Fatalf("escaped-tail peekModel = %q, want esc-mid", got)
+	}
+}
