@@ -76,6 +76,33 @@ the LICENSE-fix commit body).
    use without samples is not a passing edge. The mesh and the fuzz seeds
    are the beginning of that corpus, not the whole of it.
 
+### Evidence artifacts
+
+| artifact | what |
+|---|---|
+| `new-api-analysis/magpie-gateway-rea.html` | report I: the gateway reverse (REA + live dumps) |
+| `new-api-analysis/magpie-four-protocols-rea.html` | report II: the four protocol wires |
+| `new-api-analysis/magpie-request-journey-rea.html` | report III: one request end to end |
+| `new-api-analysis/magpie-concurrency/` | the original dir, pre-SDK (same code, module magpiegw) |
+| `new-api-analysis/*.drawio` / `.png` | capability and mapping diagrams |
+| live evidence | goroutine dumps, route probes, 1s mtime watch, kill -9 mid-stream — commands in Part B |
+
+### Decisions and why
+
+- **quadwire**, not the reference's name: four wires. The reference keeps
+  magpie wherever it is a reference (NOTICE, citations, reports); the
+  product name goes everywhere else.
+- **v0.1.1 instead of a moved v0.1.0 tag**: a module proxy caches a
+  version's zip immutably; a moved tag cannot fix a shipped LICENSE line.
+- **Squash to one root commit**: log hygiene — the story lives in
+  CHANGELOG, and magpie appears in the log only as a citation.
+- **`Options.RT http.RoundTripper`**: an exported field must not hide an
+  unexported type; the consumer smoke module is the gate that proves it.
+- **consumer/ nested + repo git init**: the build sandbox mounts the git
+  toplevel; replace => .. needs both modules under one root.
+- **go 1.26**: consumer reach; the code tops out at 1.24 (t.Context).
+- **b.Loop() over b.N**: the 1.24 benchmark rule.
+
 ## Part B — review document
 
 ### Architecture map
@@ -193,6 +220,38 @@ go test -run '^$' -fuzz FuzzParseRoundtrip -fuzztime 8s   # from a stranger modu
 gh run list --repo alex179/quadwire
 curl -s https://proxy.golang.org/github.com/alex179/quadwire/@v/v0.1.1.info
 ```
+
+### Bug ledger — what the gates caught
+
+| bug | gate that caught it | fix |
+|---|---|---|
+| `lanes.take` read the `freed` field unlocked while a releaser closed and remade it | `go test -race -count 3` | snapshot under the lock |
+| `sessionCap` zero-cap refused: the middleware refactor dropped magpie's skip-if-no-cap rule | ExampleGateway: 429, empty body | cap 0 = unlimited |
+| `mustString` returned unquoted inner bytes into RawMessage → invalid JSON on the wire | mesh: chat→gemini parse died | `rawText` |
+| buildGemini `tr := p.Thought` (IR flag false) → `thought:false` → thinking+sig lost on six edges | mesh | `tr := true` |
+| KToolResult on user-role messages ignored by the anthropic and responses builders | mesh: gemini→X lost result | tool_result block / function_call_output item |
+| the empty-shell rule swallowed reasoning-only assistant messages | mesh: responses→chat | land when thinking != "" |
+| LICENSE holder still magpiegw: the rename globs missed the extension-less file | ninth-pass rescan of the published artifact | v0.1.1 |
+| test-side: NewRequest auto-sets GetBody for strings.Reader; a drained buffer lied about `len(seen)` | protocol tests | test fixes |
+
+### Glossary
+
+- **IR** — the middle representation: Part / Message / Request / Delta /
+  Resp / Usage. Any protocol parses into it, any renders out of it.
+- **write-set** — what a protocol's Build writes. The translate whitelist.
+- **passthrough** — same protocol both sides: bytes copied, usage sniffed.
+- **residue** — features only byte fidelity holds; the passthrough-only
+  column per protocol.
+- **mesh** — the 16 directed protocol edges × features fidelity test.
+- **edge** — one (client, model, route, mode) pair with samples; the
+  per-edge evidence rule's unit.
+- **sniffer** — usage out of bytes that never passed a parse.
+- **fact writer rhythms** — coalesced affinity (<90s), batched calls
+  (~180s), inner-ring log (>10min), as observed live.
+- **stick** — which account answered a conversation; the prompt-cache
+  affinity key.
+- **tee** — the passthrough copy's second writer: bytes to the client and
+  to the sniffer at once.
 
 ### Review verdict template
 
