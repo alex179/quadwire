@@ -49,6 +49,7 @@ the LICENSE-fix commit body).
 | consumer | `cd consumer && go test ./...` | external module, replace => .. |
 | stranger | fresh module, `go get …@v0.1.1`, sandbox test | pass |
 | remote CI | `gh run list` | six runs, all success |
+| leak scan | grep for sk-/ghp_/glpat-/AKIA/xox/PRIVATE KEY, .env/pem/key files, hardcoded Bearer | clean |
 | display | pkg.go.dev, releases, proxy | 200 ×4 examples; v0.1.1 Latest; zip LICENSE correct |
 
 ### Publication state
@@ -102,6 +103,38 @@ the LICENSE-fix commit body).
   toplevel; replace => .. needs both modules under one root.
 - **go 1.26**: consumer reach; the code tops out at 1.24 (t.Context).
 - **b.Loop() over b.N**: the 1.24 benchmark rule.
+
+### What the thread established
+
+The document is shaped by one invariant, arrived at after the coverage
+question was asked of every subject it could be asked of:
+
+> **Support = write-set; full fidelity = passthrough; coverage = per-edge
+> evidence.**
+
+Subjects and their one-line answers:
+
+| subject | answer |
+|---|---|
+| magpie | three paths: passthrough all / builder whitelist / sniffer usage-only |
+| new-api | DTO mirror widest, leaks at converter and vendor edges |
+| the reference SDK, round one | zero protocol stages; concurrency + passthrough only |
+| the reference SDK, after build | four protocols × six stages; whitelist ≈ magpie minus quirk layer |
+| the feature surface | 54 lines; ✓ set translates, PT set is byte-fidelity |
+| new-api's DTO | ~52 lines in the DTO, two leaks at the edges |
+| the mesh | 16 edges × 5 features all live; signature 4/16 by design |
+| the residue | 17 lines, isomorphic across magpie / new-api / quadwire |
+| the thread itself | ten passes: surface, gates, consumer, fuzz+bench, repo, NOTICE, naming, publish, stranger, LICENSE+CI |
+
+Ten passes, in order: SDK surface (API/docs/license/examples) → gates
+(vet/race/cover/CI/CHANGELOG/godoc) → consumer (smoke module, RT type, go
+directive) → fuzz + bench → repo form (commit/tag/NOTICE) → publish (repo,
+pkg.go.dev, single-commit log) → stranger go get → LICENSE holder + v0.1.1
+(proxy immutability) → remote CI + releases + @latest cache fact → this
+document.
+
+The raw reverse-engineering evidence lives in the three HTML reports listed
+under Evidence artifacts; this document is the distillation.
 
 ## Part B — review document
 
