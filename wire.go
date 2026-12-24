@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"unicode/utf8"
@@ -542,15 +544,7 @@ var (
 	kwUsage         = []byte(`"usage"`)
 	kwUsageMetadata = []byte(`"usageMetadata"`)
 	kwError         = []byte("error")
-	emptyJSONString = json.RawMessage(`""`)
 )
-
-func rawOrString(s string) any {
-	if s == "" {
-		return emptyJSONString
-	}
-	return s
-}
 
 // usageSniffer inspects copied wire bytes line by line without buffering the
 // entire stream in memory and unmarshals only frames carrying usage fields.
@@ -1386,21 +1380,203 @@ func writeJSONString(buf *bytes.Buffer, s string) {
 
 func validJSONObject(s string) json.RawMessage {
 	trimmed := strings.TrimSpace(s)
-	if len(trimmed) > 0 && trimmed[0] == '{' && json.Valid([]byte(trimmed)) {
+	if len(trimmed) >= 2 && trimmed[0] == '{' && trimmed[len(trimmed)-1] == '}' && json.Valid([]byte(trimmed)) {
 		return json.RawMessage(trimmed)
 	}
 	return json.RawMessage("{}")
 }
 
-func validJSONObjectOrWrap(s string) json.RawMessage {
-	trimmed := strings.TrimSpace(s)
-	if len(trimmed) > 0 && trimmed[0] == '{' && json.Valid([]byte(trimmed)) {
-		return json.RawMessage(trimmed)
+func firstNonSpace(b []byte) byte {
+	for _, c := range b {
+		if !isJSONSpace(c) {
+			return c
+		}
 	}
-	b, _ := json.Marshal(struct {
-		Result string `json:"result"`
-	}{Result: s})
-	return b
+	return 0
+}
+
+func estimateBuildBytes(r *Request) int {
+	total := len(r.Model) + len(r.User) + len(r.CacheKey) + len(r.ServiceTier) +
+		len(r.Stop) + len(r.ResponseFormat) + len(r.OutputFormat) +
+		len(r.ResponseSchema) + len(r.Metadata) + len(r.SafetySettings)
+	for _, t := range r.Tools {
+		total += len(t.Name) + len(t.Description) + len(t.Schema) + 64
+	}
+	for _, p := range r.System {
+		total += len(p.Text) + len(p.CacheControl) + 48
+	}
+	for _, m := range r.Messages {
+		total += 48
+		for _, p := range m.Parts {
+			total += len(p.Text) + len(p.Signature) +
+				len(p.Call.ID) + len(p.Call.Name) + len(p.Call.Arguments) +
+				len(p.Result.ID) + len(p.Result.Name) + len(p.Result.Content) +
+				len(p.CacheControl) + 64
+			if p.Image != nil {
+				total += len(p.Image.URL) + len(p.Image.Data) + len(p.Image.MimeType) + 64
+			}
+		}
+	}
+	return total + total>>3 + total>>4 + 256
+}
+
+func appendJSONFieldKey(b []byte, key string, first *bool) []byte {
+	if !*first {
+		b = append(b, ',')
+	} else {
+		*first = false
+	}
+	b = appendJSONString(b, key)
+	return append(b, ':')
+}
+
+func appendJSONStringField(b []byte, key, val string, first *bool) []byte {
+	b = appendJSONFieldKey(b, key, first)
+	return appendJSONString(b, val)
+}
+
+func appendJSONIntField(b []byte, key string, v *int, first *bool) []byte {
+	if v == nil {
+		return b
+	}
+	b = appendJSONFieldKey(b, key, first)
+	return strconv.AppendInt(b, int64(*v), 10)
+}
+
+func appendJSONIntValField(b []byte, key string, v int, first *bool) []byte {
+	b = appendJSONFieldKey(b, key, first)
+	return strconv.AppendInt(b, int64(v), 10)
+}
+
+func appendJSONFloatField(b []byte, key string, v *float64, first *bool) ([]byte, error) {
+	if v == nil {
+		return b, nil
+	}
+	if math.IsNaN(*v) || math.IsInf(*v, 0) {
+		return nil, errors.New("json: unsupported value: NaN or Inf")
+	}
+	b = appendJSONFieldKey(b, key, first)
+	return strconv.AppendFloat(b, *v, 'g', -1, 64), nil
+}
+
+func appendJSONBoolField(b []byte, key string, v *bool, first *bool) []byte {
+	if v == nil {
+		return b
+	}
+	return appendJSONBoolValField(b, key, *v, first)
+}
+
+func appendJSONBoolValField(b []byte, key string, v bool, first *bool) []byte {
+	b = appendJSONFieldKey(b, key, first)
+	return strconv.AppendBool(b, v)
+}
+
+func appendJSONRawField(b []byte, key string, raw json.RawMessage, first *bool) []byte {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || !json.Valid(trimmed) {
+		return b
+	}
+	b = appendJSONFieldKey(b, key, first)
+	return append(b, trimmed...)
+}
+
+func appendJSONMarshalField(b []byte, key string, v any, first *bool) ([]byte, error) {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return b, err
+	}
+	b = appendJSONFieldKey(b, key, first)
+	return append(b, raw...), nil
+}
+
+func appendJSONValidObject(b []byte, s string) []byte {
+	trimmed := strings.TrimSpace(s)
+	if len(trimmed) >= 2 && trimmed[0] == '{' && trimmed[len(trimmed)-1] == '}' && json.Valid([]byte(trimmed)) {
+		return append(b, trimmed...)
+	}
+	return append(b, "{}"...)
+}
+
+func appendJSONValidObjectOrWrap(b []byte, s string) []byte {
+	trimmed := strings.TrimSpace(s)
+	if len(trimmed) >= 2 && trimmed[0] == '{' && trimmed[len(trimmed)-1] == '}' && json.Valid([]byte(trimmed)) {
+		return append(b, trimmed...)
+	}
+	b = append(b, `{"result":`...)
+	b = appendJSONString(b, s)
+	return append(b, '}')
+}
+
+// unwrapSingleResultJSON extracts the string value of a single-key
+// {"result":"..."} JSON object without allocating a map.
+func unwrapSingleResultJSON(data []byte) (string, bool) {
+	start := 0
+	end := len(data) - 1
+	for start <= end && isJSONSpace(data[start]) {
+		start++
+	}
+	for end > start && isJSONSpace(data[end]) {
+		end--
+	}
+	if end-start < 12 || data[start] != '{' || data[end] != '}' {
+		return "", false
+	}
+	p := start + 1
+	for p < end && isJSONSpace(data[p]) {
+		p++
+	}
+	const key = `"result"`
+	if p+len(key) > end || string(data[p:p+len(key)]) != key {
+		return "", false
+	}
+	p += len(key)
+	for p < end && isJSONSpace(data[p]) {
+		p++
+	}
+	if p >= end || data[p] != ':' {
+		return "", false
+	}
+	p++
+	for p < end && isJSONSpace(data[p]) {
+		p++
+	}
+	if p >= end || data[p] != '"' {
+		return "", false
+	}
+	quoteStart := p
+	p++
+	strStart := p
+	hasEsc := false
+	for p < end && data[p] != '"' {
+		if data[p] < 0x20 {
+			return "", false
+		}
+		if data[p] == '\\' {
+			hasEsc = true
+			p += 2
+			continue
+		}
+		p++
+	}
+	if p >= end || data[p] != '"' {
+		return "", false
+	}
+	strEnd := p
+	p++
+	for p < end && isJSONSpace(data[p]) {
+		p++
+	}
+	if p != end {
+		return "", false
+	}
+	if !hasEsc {
+		return string(data[strStart:strEnd]), true
+	}
+	var s string
+	if json.Unmarshal(data[quoteStart:strEnd+1], &s) != nil {
+		return "", false
+	}
+	return s, true
 }
 
 func normFinish(raw string) string {

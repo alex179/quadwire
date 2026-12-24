@@ -11,30 +11,31 @@ Google Gemini.
 
 | Gate | Command | Result |
 |---|---|---|
-| Tests + race + cover | `go-build-limited test -race -cover -timeout 300s ./...` | PASS, 85.9% statement coverage |
-| Mesh + perf + context + Phase 3 regression (non-race) | `go-build-limited test -v -run 'TestMesh\|TestPerf\|TestContextScaleMatrix\|TestInterleavedParallelToolCalls\|TestAnthropicToolResultWithImage\|TestPeekModelTailAndMiddle\|TestUpstreamAPIKeyDoesNotLeakClientAuth\|TestClientDisconnectStopsPassthroughDrain\|TestNoRetryAfterUpstream200DecodeError\|TestKeySlotGateQueueNoSliceLeak\|TestRPMRefusedReachable' -timeout 300s .` | Request mesh 176/176, Stream mesh 16/16, Parallel tool stream mesh 16/16, Whole mesh 16/16, all context, alloc & regression checks green |
-| Race repeat | `go-build-limited test -race -count 2 -timeout 300s ./...` | PASS (51.752s) |
-| Consumer smoke | `cd consumer && go-build-limited test ./...` | PASS (0.005s) |
-| Fuzz | `go-build-limited test -run '^$' -fuzz FuzzParseRoundtrip -fuzztime 5s .` | PASS (50,504 execs, 0 crashes) |
+| Tests + race + cover | `go-build-limited test -race -cover -timeout 300s ./...` | PASS, 84.6% statement coverage |
+| Mesh + perf + context + Phase 4 regression (non-race) | `go-build-limited test -v -run 'TestMesh\|TestPerf\|TestContextScaleMatrix\|TestUnwrapSingleResultJSON\|TestDirectBuildEdgeCases' -timeout 300s .` | Request mesh 176/176, Stream mesh 16/16, Parallel tool stream mesh 16/16, Whole mesh 16/16, all context, alloc & regression checks green |
+| Race repeat | `go-build-limited test -race -count 2 -timeout 300s ./...` | PASS (42.320s) |
+| Consumer smoke | `cd consumer && go-build-limited test ./...` | PASS (0.002s) |
+| Fuzz | `go-build-limited test -run '^$' -fuzz FuzzParseRoundtrip -fuzztime 10s .` | PASS (111,038 execs, 0 crashes) |
 
 ## Measured Performance (linux/arm64, 1 CPU / 1 GiB cgroup)
 
 - **High-concurrency gateway load** (`TestPerfHighConcurrencyLoad`, 32 workers, 320 mixed passthrough + translate requests):
-  - **9,361.7 req/s** (`34 ms` total), `p50 = 3.46 ms`, `p95 = 5.04 ms`, `p99 = 7.41 ms`, `max = 8.33 ms`, 0 errors, 0 goroutine leaks.
+  - **10,611.4 req/s** (`30 ms` total), `p50 = 2.91 ms`, `p95 = 5.22 ms`, `p99 = 5.81 ms`, `max = 5.99 ms`, 0 errors, 0 goroutine leaks.
 - **20,000-chunk streaming memory bound** (`TestPerfStreamingMemoryBounded`):
   - **0 KB** retained heap delta for both `TranslateStream` and `usageSniffer`.
 - **Sustained `fileSink` burst** (`TestPerfFactWriterSustainedLoad`, 20 writers x 500 records):
   - **10,000 / 10,000** valid NDJSON lines persisted with 0 drops.
 - **Context-Window Scale Matrix (32K -> 2M tokens, `TestContextScaleMatrix`)**:
-  - `peekModel` tail lookup: `4.71 µs` on `2M` (`Bench`: `4.10 µs/op`, 1 alloc), `5.96 µs` on `1M` (`Bench`: `4.12 µs/op`, 1 alloc), `208.4 ns/op` on `1M` head.
-  - `1M` (`4.20 MiB`) passthrough: `2.36 ms` (`1,779.3 MB/s`, `3.04x` alloc); `chat->anthropic`: `20.57 ms` (`17.00 MiB`, `4.04x`); `gemini->responses`: `24.22 ms` (`19.68 MiB`, `4.65x`).
-  - `2M` (`8.40 MiB`) passthrough: `8.33 ms` (`1,009.4 MB/s`, `3.02x` alloc); `chat->anthropic`: `43.30 ms` (`33.83 MiB`, `4.03x`); `gemini->responses`: `51.94 ms` (`39.54 MiB`, `4.67x`).
-  - `64K` token long output stream: `chat->anthropic` `46 ms` (`1.39M tok/s`, `0 KB` retained); `chat->responses` `49 ms` (`1.30M tok/s`); `sniffer` `9 ms` (`7.22M tok/s`).
-  - Concurrent `200K` load (`4x2`): passthrough `1,178.1 req/s` (`p50=3ms`), translate `180.2 req/s` (`p50=20ms`).
-  - Concurrent `1M` load (`2x2`): passthrough `351.7 req/s` (`p50=6ms`), translate `37.4 req/s` (`p50=59ms`).
-- **Focused Benchmarks** (`go-build-limited test -run '^$' -bench ... -benchtime 5x .`):
-  - `BenchmarkTranslateStream`: `164.4-184.2 µs/op` (`127.1-233.5 MB/s`), `286-712 allocs/op`
-  - `BenchmarkTranslateStream_1000Tokens`: `chat->anthropic` `813.1 µs/op` (`139.5 MB/s`), `anthropic->chat` `836.8 µs/op` (`145.7 MB/s`)
-  - `BenchmarkSniff_AllProtocols_Large` (500 SSE chunks): `63.3-155.5 µs/op` (`561.0-890.0 MB/s`), **4-8 allocs/op**
-  - `BenchmarkContext_ParseBuild`: `2M/chat->anthropic` `47.3 ms/op` (`43.8 MiB`, `51,682 allocs`); `2M/chat->responses` `77.5 ms/op` (`58.8 MiB`, `47,712 allocs`)
-  - `BenchmarkConcurrencyParallel` (`-benchtime 5x`): `rpmWindow` `850.0 ns/op` (`1 alloc`), `keySlotGate` `2.85 µs/op`, `lanes` `3.93 µs/op`, `sessionCap` `7.17 µs/op`, `fileSinkRecord` `18.88 µs/op`.
+  - `peekModel`: `1M` head `250.0 ns/op`, `1M` tail `4.13 µs/op`, `2M` tail `5.33 µs/op` (`24 B/op`, `1 alloc`).
+  - `1M` (`4.20 MiB`) passthrough: `1.42 ms` (`2,955.3 MB/s`, `4.36 MiB`, **`1.04x`**).
+  - `1M` cross-protocol `Parse + Build`: `chat->anthropic` `19.99 ms` (`3.12x`), `anthropic->gemini` `23.47 ms` (`3.16x`), `gemini->responses` `17.12 ms` (`2.91x`), `responses->chat` `25.07 ms` (`3.57x`).
+  - `2M` (`8.40 MiB`) passthrough: `4.22 ms` (`1,990.0 MB/s`, `8.55 MiB`, **`1.02x`**).
+  - `2M` cross-protocol `Parse + Build`: `chat->anthropic` `39.29 ms` (`27.01 MiB`, **`3.21x`**), `anthropic->gemini` `50.73 ms` (`26.98 MiB`, **`3.20x`**), `gemini->responses` `35.82 ms` (`24.87 MiB`, **`2.94x`**), `responses->chat` `49.25 ms` (`31.35 MiB`, **`3.70x`**).
+  - `64K` token long output stream: `chat->anthropic` `45 ms` (`1.44M tok/s`, `4.92 MiB`, `0 KB` retained; Bench: `37.6 ms`, `1.03 MB/op`, `64,030 allocs` = `1.00 alloc/token`); `chat->responses` `49 ms` (`1.30M tok/s`, `8.23 MiB`); `sniffer` `9 ms` (`7.27M tok/s`; Bench: `5.82 ms`, `308 B/op`, `6 allocs`).
+  - Concurrent `200K` load (`4x2`): passthrough `2,081.9 req/s` (`p50=2ms`, `7.2 MiB`), translate `207.5 req/s` (`p50=19ms`, `27.5 MiB`).
+  - Concurrent `1M` load (`2x2`): passthrough `548.0 req/s` (`p50=4ms`, `17.2 MiB`), translate `42.7 req/s` (`p50=49ms`, `69.7 MiB`).
+- **Focused Benchmarks** (`go-build-limited test -run '^$' -bench 'BenchmarkContext_|BenchmarkTranslateStream_1000Tokens' -benchtime 5x .`):
+  - `BenchmarkTranslateStream_1000Tokens`: `chat->anthropic` `959.9 µs/op` (`22.6 KB/op`, `1,080 allocs`), `anthropic->chat` `816.7 µs/op` (`149.3 MB/s`, `2,078 allocs`)
+  - `BenchmarkContext_Passthrough/1M`: `1.60 ms/op` (`2,757.9 MB/s`, `4.50 MB/op`, `214 allocs`)
+  - `BenchmarkContext_ParseBuild_AllEdges/1M`: `chat->anthropic` `20.5 ms` (`13.8 MB`), `anthropic->gemini` `25.7 ms` (`14.0 MB`), `gemini->responses` `19.8 ms` (`12.9 MB`), `responses->chat` `32.5 ms` (`15.8 MB`)
+  - `BenchmarkContext_ParseBuild_AllEdges/2M`: `chat->anthropic` `42.6 ms` (`28.3 MB`), `gemini->responses` `52.8 ms` (`26.1 MB`), `responses->chat` `50.7 ms` (`32.9 MB`), `anthropic->gemini` (`28.3 MB`).

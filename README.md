@@ -95,10 +95,16 @@ http.Handle("/v1/", g)
   sniff takes 4-8 allocations at `561-890 MB/s`); `peekModel` uses 4 KiB
   head/tail fast windows with full depth-tracked fallback (`208.4 ns` on 1M
   head, `4.10 µs` on 2M tail).
-- **Single-pass request building**: `buildChat`, `buildAnthropic`, and
-  `buildResponses` serialize typed output structs in one `json.Marshal` pass
-  (eliminating intermediate `json.RawMessage` marshaling, holding 2M-token
-  `chat->anthropic` amplification to `4.03x`).
+- **Single-pass parsing & direct pre-sized building**: all four `Parse` codecs
+  decode polymorphic JSON fields (`content`, `input`, `functionResponse`) via
+  custom `UnmarshalJSON` without intermediate `json.RawMessage` copies, and all
+  four `Build` codecs serialize directly into one pre-sized `[]byte` buffer
+  via `appendJSONString`. Across all 4 directed 2M-token (`~8.4 MiB`) edges,
+  memory amplification stays at `2.94x-3.70x`; 2M passthrough stays at `1.02x`
+  (`1.99 GB/s`).
+- **Low-allocation streaming**: `chatStreamDecoder` reuses its cleared `Choices`
+  backing array (`1.00 alloc/token` and `1.03 MB` total alloc across 64,000
+  tokens in `chat->anthropic`, `1.44M tok/s`).
 - **Interleaved parallel tool streaming**: `anthropicStreamEncoder` and
   `responsesStreamEncoder` track multiple concurrent `ToolIndex` streams
   without splitting arguments or corrupting `ToolIndex`.

@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("{\"messAges\":[{\"Content\":\"0\"},{\"role\":\"0\",\"Content\":\"0\"}]}")

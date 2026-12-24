@@ -67,32 +67,79 @@ type aReq struct {
 	Stream bool   `json:"stream,omitempty"`
 }
 
-// Single-pass output structs used by buildAnthropic to avoid double JSON encoding.
-type aOutBlock struct {
-	Type         string          `json:"type"`
-	Text         string          `json:"text,omitempty"`
-	Thinking     string          `json:"thinking,omitempty"`
-	Signature    string          `json:"signature,omitempty"`
-	Data         string          `json:"data,omitempty"`
-	ID           string          `json:"id,omitempty"`
-	Name         string          `json:"name,omitempty"`
-	Input        json.RawMessage `json:"input,omitempty"`
-	ToolUseID    string          `json:"tool_use_id,omitempty"`
-	Content      any             `json:"content,omitempty"`
-	IsError      bool            `json:"is_error,omitempty"`
-	Source       *aImageSource   `json:"source,omitempty"`
-	CacheControl json.RawMessage `json:"cache_control,omitempty"`
+// Single-pass parse structs used by parseAnthropic to avoid intermediate json.RawMessage copies.
+type aParseToolContent struct {
+	text string
+	imgs []*ImagePart
 }
 
-type aOutMsg struct {
-	Role    string      `json:"role"`
-	Content []aOutBlock `json:"content"`
+func (c *aParseToolContent) UnmarshalJSON(data []byte) error {
+	switch firstNonSpace(data) {
+	case '"':
+		return json.Unmarshal(data, &c.text)
+	case '[':
+		var sub []aParseBlock
+		if err := json.Unmarshal(data, &sub); err != nil {
+			return err
+		}
+		var sb strings.Builder
+		for _, b := range sub {
+			switch b.Type {
+			case "text":
+				sb.WriteString(b.Text)
+			case "image":
+				if img := parseAnthropicImageSource(b.Source); img != nil {
+					c.imgs = append(c.imgs, img)
+				}
+			}
+		}
+		c.text = sb.String()
+	}
+	return nil
 }
 
-type aOutReq struct {
+type aParseBlock struct {
+	Type         string            `json:"type"`
+	Text         string            `json:"text,omitempty"`
+	Thinking     string            `json:"thinking,omitempty"`
+	Signature    string            `json:"signature,omitempty"`
+	Data         string            `json:"data,omitempty"`
+	ID           string            `json:"id,omitempty"`
+	Name         string            `json:"name,omitempty"`
+	Input        json.RawMessage   `json:"input,omitempty"`
+	ToolUseID    string            `json:"tool_use_id,omitempty"`
+	Content      aParseToolContent `json:"content,omitempty"`
+	IsError      bool              `json:"is_error,omitempty"`
+	Source       *aImageSource     `json:"source,omitempty"`
+	CacheControl json.RawMessage   `json:"cache_control,omitempty"`
+}
+
+type aParseContent struct {
+	text   string
+	blocks []aParseBlock
+	isArr  bool
+}
+
+func (c *aParseContent) UnmarshalJSON(data []byte) error {
+	switch firstNonSpace(data) {
+	case '"':
+		return json.Unmarshal(data, &c.text)
+	case '[':
+		c.isArr = true
+		return json.Unmarshal(data, &c.blocks)
+	}
+	return nil
+}
+
+type aParseMsg struct {
+	Role    string        `json:"role"`
+	Content aParseContent `json:"content"`
+}
+
+type aParseReq struct {
 	Model         string          `json:"model"`
-	System        []aOutBlock     `json:"system,omitempty"`
-	Messages      []aOutMsg       `json:"messages"`
+	System        aParseContent   `json:"system,omitempty"`
+	Messages      []aParseMsg     `json:"messages"`
 	Tools         []aTool         `json:"tools,omitempty"`
 	ToolChoice    any             `json:"tool_choice,omitempty"`
 	Thinking      *aThinking      `json:"thinking,omitempty"`
@@ -167,7 +214,7 @@ func parseAnthropicImageSource(src *aImageSource) *ImagePart {
 }
 
 func parseAnthropic(body []byte) (*Request, error) {
-	var r aReq
+	var r aParseReq
 	if err := json.Unmarshal(body, &r); err != nil {
 		return nil, err
 	}
@@ -188,22 +235,14 @@ func parseAnthropic(body []byte) (*Request, error) {
 	if r.Thinking != nil {
 		req.ThinkingBudget = r.Thinking.BudgetTokens
 	}
-	if len(r.System) > 0 {
-		var s string
-		if json.Unmarshal(r.System, &s) == nil {
-			if s != "" {
-				req.System = append(req.System, Part{Kind: KText, Text: s})
-			}
-		} else {
-			var blocks []aBlock
-			if json.Unmarshal(r.System, &blocks) == nil {
-				for _, b := range blocks {
-					if b.Type == "text" {
-						req.System = append(req.System, Part{Kind: KText, Text: b.Text, CacheControl: b.CacheControl})
-					}
-				}
+	if r.System.isArr {
+		for _, b := range r.System.blocks {
+			if b.Type == "text" {
+				req.System = append(req.System, Part{Kind: KText, Text: b.Text, CacheControl: b.CacheControl})
 			}
 		}
+	} else if r.System.text != "" {
+		req.System = append(req.System, Part{Kind: KText, Text: r.System.text})
 	}
 	if len(r.Tools) > 0 {
 		req.Tools = make([]Tool, 0, len(r.Tools))
@@ -213,16 +252,14 @@ func parseAnthropic(body []byte) (*Request, error) {
 	}
 	req.Messages = make([]Message, 0, len(r.Messages))
 	for _, m := range r.Messages {
-		var blocks []aBlock
-		if json.Unmarshal(m.Content, &blocks) != nil {
-			var s string
-			if json.Unmarshal(m.Content, &s) == nil && s != "" {
-				req.Messages = append(req.Messages, Message{Role: m.Role, Parts: []Part{{Kind: KText, Text: s}}})
+		if !m.Content.isArr {
+			if m.Content.text != "" {
+				req.Messages = append(req.Messages, Message{Role: m.Role, Parts: []Part{{Kind: KText, Text: m.Content.text}}})
 			}
 			continue
 		}
-		msg := Message{Role: m.Role, Parts: make([]Part, 0, len(blocks))}
-		for _, b := range blocks {
+		msg := Message{Role: m.Role, Parts: make([]Part, 0, len(m.Content.blocks))}
+		for _, b := range m.Content.blocks {
 			switch b.Type {
 			case "text":
 				msg.Parts = append(msg.Parts, Part{Kind: KText, Text: b.Text, CacheControl: b.CacheControl})
@@ -241,40 +278,59 @@ func parseAnthropic(body []byte) (*Request, error) {
 			case "tool_use":
 				msg.Parts = append(msg.Parts, Part{Kind: KToolCall, Call: ToolCall{ID: b.ID, Name: b.Name, Arguments: string(b.Input)}})
 			case "tool_result":
-				var sub []aBlock
-				if json.Unmarshal(b.Content, &sub) == nil {
-					var textBuf strings.Builder
-					var imgs []*ImagePart
-					for _, sb := range sub {
-						switch sb.Type {
-						case "text":
-							textBuf.WriteString(sb.Text)
-						case "image":
-							if img := parseAnthropicImageSource(sb.Source); img != nil {
-								imgs = append(imgs, img)
-							}
-						}
-					}
-					msg.Parts = append(msg.Parts, Part{
-						Kind:         KToolResult,
-						Result:       ToolResult{ID: b.ToolUseID, Content: textBuf.String(), IsError: b.IsError},
-						CacheControl: b.CacheControl,
-					})
-					for _, img := range imgs {
-						msg.Parts = append(msg.Parts, Part{Kind: KImage, Image: img, CacheControl: b.CacheControl})
-					}
-				} else {
-					msg.Parts = append(msg.Parts, Part{
-						Kind:         KToolResult,
-						Result:       ToolResult{ID: b.ToolUseID, Content: cwContentText(b.Content), IsError: b.IsError},
-						CacheControl: b.CacheControl,
-					})
+				msg.Parts = append(msg.Parts, Part{
+					Kind:         KToolResult,
+					Result:       ToolResult{ID: b.ToolUseID, Content: b.Content.text, IsError: b.IsError},
+					CacheControl: b.CacheControl,
+				})
+				for _, img := range b.Content.imgs {
+					msg.Parts = append(msg.Parts, Part{Kind: KImage, Image: img, CacheControl: b.CacheControl})
 				}
 			}
 		}
 		req.Messages = append(req.Messages, msg)
 	}
 	return req, nil
+}
+
+func anthropicMsgHasBlocks(parts []Part) bool {
+	for _, p := range parts {
+		switch p.Kind {
+		case KText:
+			if p.Text != "" {
+				return true
+			}
+		case KImage:
+			if p.Image != nil && (p.Image.Data != "" || p.Image.URL != "") {
+				return true
+			}
+		case KToolResult, KThinking, KToolCall:
+			return true
+		case KServerBlock:
+			if p.SealedBy == "" || p.SealedBy == PAnthropic {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func appendAnthropicTextBlock(buf []byte, text string, cacheControl json.RawMessage, first *bool) []byte {
+	if !*first {
+		buf = append(buf, ',')
+	} else {
+		*first = false
+	}
+	buf = append(buf, `{"type":"text"`...)
+	if text != "" {
+		buf = append(buf, `,"text":`...)
+		buf = appendJSONString(buf, text)
+	}
+	if cc := bytes.TrimSpace(cacheControl); len(cc) > 0 && json.Valid(cc) {
+		buf = append(buf, `,"cache_control":`...)
+		buf = append(buf, cc...)
+	}
+	return append(buf, '}')
 }
 
 func buildAnthropic(r *Request) ([]byte, error) {
@@ -292,126 +348,271 @@ func buildAnthropic(r *Request) ([]byte, error) {
 	if budget > 0 && maxTokens <= budget {
 		maxTokens = budget + 1024
 	}
-	out := aOutReq{
-		Model:         r.Model,
-		Stream:        r.Stream,
-		MaxTokens:     maxTokens,
-		StopSequences: stopSequencesArray(r.Stop),
-		Temperature:   r.Temperature,
-		TopP:          r.TopP,
-		TopK:          r.TopK,
-		Speed:         r.Speed,
-	}
-	if fmtJSON := buildAnthropicOutputFormat(r); len(fmtJSON) > 0 {
-		out.OutputConfig = &struct {
-			Format json.RawMessage `json:"format,omitempty"`
-		}{Format: fmtJSON}
-	}
-	if budget > 0 {
-		out.Thinking = &aThinking{Type: "enabled", BudgetTokens: budget}
-	}
-	if r.ToolChoice != nil {
-		out.ToolChoice = convertToolChoice(r.ToolChoice, PAnthropic)
-	}
-	sysBlocks := systemOutBlocks(r.System)
-	if len(r.Tools) > 0 {
-		out.Tools = make([]aTool, 0, len(r.Tools))
-		for _, t := range r.Tools {
-			out.Tools = append(out.Tools, aTool{Name: t.Name, Description: t.Description, InputSchema: t.Schema})
+
+	buf := make([]byte, 0, estimateBuildBytes(r))
+	buf = append(buf, '{')
+	first := true
+	buf = appendJSONStringField(buf, "model", r.Model, &first)
+
+	// Collect top-level system text blocks plus system/developer messages.
+	hasSys := false
+	for _, p := range r.System {
+		if p.Kind == KText && p.Text != "" {
+			hasSys = true
+			break
 		}
 	}
-
-	type roleBlocks struct {
-		role   string
-		blocks []aOutBlock
+	if !hasSys {
+		for _, m := range r.Messages {
+			if m.Role == "system" || m.Role == "developer" {
+				for _, p := range m.Parts {
+					if p.Kind == KText && p.Text != "" {
+						hasSys = true
+						break
+					}
+				}
+				if hasSys {
+					break
+				}
+			}
+		}
 	}
-	merged := make([]roleBlocks, 0, len(r.Messages))
+	if hasSys {
+		buf = appendJSONFieldKey(buf, "system", &first)
+		buf = append(buf, '[')
+		sysFirst := true
+		for _, p := range r.System {
+			if p.Kind == KText && p.Text != "" {
+				buf = appendAnthropicTextBlock(buf, p.Text, p.CacheControl, &sysFirst)
+			}
+		}
+		for _, m := range r.Messages {
+			if m.Role == "system" || m.Role == "developer" {
+				for _, p := range m.Parts {
+					if p.Kind == KText && p.Text != "" {
+						buf = appendAnthropicTextBlock(buf, p.Text, p.CacheControl, &sysFirst)
+					}
+				}
+			}
+		}
+		buf = append(buf, ']')
+	}
 
+	buf = appendJSONFieldKey(buf, "messages", &first)
+	buf = append(buf, '[')
+	prevRole := ""
+	msgFirst := true
+	msgOpen := false
+	blockFirst := true
 	for _, m := range r.Messages {
 		if m.Role == "system" || m.Role == "developer" {
-			sysBlocks = append(sysBlocks, systemOutBlocks(m.Parts)...)
+			continue
+		}
+		if !anthropicMsgHasBlocks(m.Parts) {
 			continue
 		}
 		role := m.Role
 		if role == "tool" {
 			role = "user"
 		}
-		blocks := make([]aOutBlock, 0, len(m.Parts))
+		if msgOpen && role != prevRole {
+			buf = append(buf, "]}"...)
+			msgOpen = false
+		}
+		if !msgOpen {
+			if !msgFirst {
+				buf = append(buf, ',')
+			} else {
+				msgFirst = false
+			}
+			buf = append(buf, `{"role":`...)
+			buf = appendJSONString(buf, role)
+			buf = append(buf, `,"content":[`...)
+			prevRole = role
+			msgOpen = true
+			blockFirst = true
+		}
 		for _, p := range m.Parts {
 			switch p.Kind {
 			case KText:
 				if p.Text != "" {
-					blocks = append(blocks, aOutBlock{Type: "text", Text: p.Text, CacheControl: p.CacheControl})
+					buf = appendAnthropicTextBlock(buf, p.Text, p.CacheControl, &blockFirst)
 				}
 			case KImage:
-				if p.Image != nil {
-					if p.Image.Data != "" {
-						mime := p.Image.MimeType
-						if mime == "" {
-							mime = "image/png"
-						}
-						blocks = append(blocks, aOutBlock{
-							Type:         "image",
-							Source:       &aImageSource{Type: "base64", MediaType: mime, Data: p.Image.Data},
-							CacheControl: p.CacheControl,
-						})
-					} else if p.Image.URL != "" {
-						blocks = append(blocks, aOutBlock{
-							Type:         "image",
-							Source:       &aImageSource{Type: "url", URL: p.Image.URL},
-							CacheControl: p.CacheControl,
-						})
-					}
+				if p.Image == nil {
+					continue
 				}
+				if p.Image.Data == "" && p.Image.URL == "" {
+					continue
+				}
+				if !blockFirst {
+					buf = append(buf, ',')
+				} else {
+					blockFirst = false
+				}
+				buf = append(buf, `{"type":"image","source":{"type":`...)
+				if p.Image.Data != "" {
+					mime := p.Image.MimeType
+					if mime == "" {
+						mime = "image/png"
+					}
+					buf = append(buf, `"base64","media_type":`...)
+					buf = appendJSONString(buf, mime)
+					buf = append(buf, `,"data":`...)
+					buf = appendJSONString(buf, p.Image.Data)
+					buf = append(buf, '}')
+				} else {
+					buf = append(buf, `"url","url":`...)
+					buf = appendJSONString(buf, p.Image.URL)
+					buf = append(buf, '}')
+				}
+				if cc := bytes.TrimSpace(p.CacheControl); len(cc) > 0 && json.Valid(cc) {
+					buf = append(buf, `,"cache_control":`...)
+					buf = append(buf, cc...)
+				}
+				buf = append(buf, '}')
 			case KToolResult:
-				blocks = append(blocks, aOutBlock{
-					Type:         "tool_result",
-					ToolUseID:    p.Result.ID,
-					Content:      rawOrString(p.Result.Content),
-					IsError:      p.Result.IsError,
-					CacheControl: p.CacheControl,
-				})
+				if !blockFirst {
+					buf = append(buf, ',')
+				} else {
+					blockFirst = false
+				}
+				buf = append(buf, `{"type":"tool_result"`...)
+				if p.Result.ID != "" {
+					buf = append(buf, `,"tool_use_id":`...)
+					buf = appendJSONString(buf, p.Result.ID)
+				}
+				buf = append(buf, `,"content":`...)
+				buf = appendJSONString(buf, p.Result.Content)
+				if p.Result.IsError {
+					buf = append(buf, `,"is_error":true`...)
+				}
+				if cc := bytes.TrimSpace(p.CacheControl); len(cc) > 0 && json.Valid(cc) {
+					buf = append(buf, `,"cache_control":`...)
+					buf = append(buf, cc...)
+				}
+				buf = append(buf, '}')
 			case KThinking:
+				if !blockFirst {
+					buf = append(buf, ',')
+				} else {
+					blockFirst = false
+				}
 				sig := ""
 				if p.SignedBy == "" || p.SignedBy == PAnthropic {
 					sig = p.Signature
 				}
-				blocks = append(blocks, aOutBlock{Type: "thinking", Thinking: p.Text, Signature: sig})
-			case KServerBlock:
-				if p.SealedBy == "" || p.SealedBy == PAnthropic {
-					blocks = append(blocks, aOutBlock{Type: "redacted_thinking", Data: p.Text})
+				buf = append(buf, `{"type":"thinking"`...)
+				if p.Text != "" {
+					buf = append(buf, `,"thinking":`...)
+					buf = appendJSONString(buf, p.Text)
 				}
+				if sig != "" {
+					buf = append(buf, `,"signature":`...)
+					buf = appendJSONString(buf, sig)
+				}
+				buf = append(buf, '}')
+			case KServerBlock:
+				if p.SealedBy != "" && p.SealedBy != PAnthropic {
+					continue
+				}
+				if !blockFirst {
+					buf = append(buf, ',')
+				} else {
+					blockFirst = false
+				}
+				buf = append(buf, `{"type":"redacted_thinking"`...)
+				if p.Text != "" {
+					buf = append(buf, `,"data":`...)
+					buf = appendJSONString(buf, p.Text)
+				}
+				buf = append(buf, '}')
 			case KToolCall:
-				blocks = append(blocks, aOutBlock{Type: "tool_use", ID: p.Call.ID, Name: p.Call.Name, Input: validJSONObject(p.Call.Arguments)})
+				if !blockFirst {
+					buf = append(buf, ',')
+				} else {
+					blockFirst = false
+				}
+				buf = append(buf, `{"type":"tool_use"`...)
+				if p.Call.ID != "" {
+					buf = append(buf, `,"id":`...)
+					buf = appendJSONString(buf, p.Call.ID)
+				}
+				if p.Call.Name != "" {
+					buf = append(buf, `,"name":`...)
+					buf = appendJSONString(buf, p.Call.Name)
+				}
+				buf = append(buf, `,"input":`...)
+				buf = appendJSONValidObject(buf, p.Call.Arguments)
+				buf = append(buf, '}')
 			}
 		}
-		if len(blocks) == 0 {
-			continue
-		}
-		if n := len(merged); n > 0 && merged[n-1].role == role {
-			merged[n-1].blocks = append(merged[n-1].blocks, blocks...)
-		} else {
-			merged = append(merged, roleBlocks{role: role, blocks: blocks})
-		}
 	}
-	if len(sysBlocks) > 0 {
-		out.System = sysBlocks
+	if msgOpen {
+		buf = append(buf, "]}"...)
 	}
-	out.Messages = make([]aOutMsg, 0, len(merged))
-	for _, mb := range merged {
-		out.Messages = append(out.Messages, aOutMsg{Role: mb.role, Content: mb.blocks})
-	}
-	return json.Marshal(out)
-}
+	buf = append(buf, ']')
 
-func systemOutBlocks(parts []Part) []aOutBlock {
-	var blocks []aOutBlock
-	for _, p := range parts {
-		if p.Kind == KText && p.Text != "" {
-			blocks = append(blocks, aOutBlock{Type: "text", Text: p.Text, CacheControl: p.CacheControl})
+	if len(r.Tools) > 0 {
+		buf = appendJSONFieldKey(buf, "tools", &first)
+		buf = append(buf, '[')
+		for i, t := range r.Tools {
+			if i > 0 {
+				buf = append(buf, ',')
+			}
+			buf = append(buf, `{"name":`...)
+			buf = appendJSONString(buf, t.Name)
+			if t.Description != "" {
+				buf = append(buf, `,"description":`...)
+				buf = appendJSONString(buf, t.Description)
+			}
+			if sc := bytes.TrimSpace(t.Schema); len(sc) > 0 && json.Valid(sc) {
+				buf = append(buf, `,"input_schema":`...)
+				buf = append(buf, sc...)
+			}
+			buf = append(buf, '}')
+		}
+		buf = append(buf, ']')
+	}
+	if r.ToolChoice != nil {
+		var err error
+		buf, err = appendJSONMarshalField(buf, "tool_choice", convertToolChoice(r.ToolChoice, PAnthropic), &first)
+		if err != nil {
+			return nil, err
 		}
 	}
-	return blocks
+	if budget > 0 {
+		buf = appendJSONFieldKey(buf, "thinking", &first)
+		buf = append(buf, `{"type":"enabled","budget_tokens":`...)
+		buf = strconv.AppendInt(buf, int64(budget), 10)
+		buf = append(buf, '}')
+	}
+	buf = appendJSONIntValField(buf, "max_tokens", maxTokens, &first)
+	buf = appendJSONRawField(buf, "stop_sequences", stopSequencesArray(r.Stop), &first)
+	var err error
+	buf, err = appendJSONFloatField(buf, "temperature", r.Temperature, &first)
+	if err != nil {
+		return nil, err
+	}
+	buf, err = appendJSONFloatField(buf, "top_p", r.TopP, &first)
+	if err != nil {
+		return nil, err
+	}
+	buf = appendJSONIntField(buf, "top_k", r.TopK, &first)
+	if fmtJSON := buildAnthropicOutputFormat(r); len(fmtJSON) > 0 && json.Valid(bytes.TrimSpace(fmtJSON)) {
+		buf = appendJSONFieldKey(buf, "output_config", &first)
+		buf = append(buf, `{"format":`...)
+		buf = append(buf, bytes.TrimSpace(fmtJSON)...)
+		buf = append(buf, '}')
+	}
+	if r.Speed != "" {
+		buf = appendJSONStringField(buf, "speed", r.Speed, &first)
+	}
+	if r.Stream {
+		buf = appendJSONBoolValField(buf, "stream", true, &first)
+	}
+	buf = append(buf, '}')
+	return buf, nil
 }
 
 func mustJSON(v any) json.RawMessage {

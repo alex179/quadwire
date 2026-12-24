@@ -989,3 +989,95 @@ func TestPeekModelTailAndMiddle(t *testing.T) {
 		t.Fatalf("escaped-tail peekModel = %q, want esc-mid", got)
 	}
 }
+
+func TestUnwrapSingleResultJSON(t *testing.T) {
+	cases := []struct {
+		in     string
+		want   string
+		wantOK bool
+	}{
+		{`{"result":"ok"}`, "ok", true},
+		{` { "result" : "a\"b\nc" } `, "a\"b\nc", true},
+		{`{"result":""}`, "", true},
+		{`{"result":"a","extra":1}`, "", false},
+		{`{"other":"ok"}`, "", false},
+		{`{"result":123}`, "", false},
+		{`{}`, "", false},
+		{`{"result":"\x"}`, "", false},
+		{`{"result":"unterminated`, "", false},
+	}
+	for _, tc := range cases {
+		got, ok := unwrapSingleResultJSON([]byte(tc.in))
+		if ok != tc.wantOK || got != tc.want {
+			t.Fatalf("unwrapSingleResultJSON(%q) = (%q, %v), want (%q, %v)", tc.in, got, ok, tc.want, tc.wantOK)
+		}
+	}
+}
+
+func TestDirectBuildEdgeCases(t *testing.T) {
+	req := &Request{
+		Model:  "edge-model",
+		Stream: true,
+		System: []Part{{Kind: KText, Text: "sys \"quote\" \\slash\n\t<> & 中文", CacheControl: json.RawMessage(`{"type":"ephemeral"}`)}},
+		Tools: []Tool{{
+			Name:        "fn_1",
+			Description: "desc \"line1\"\nline2",
+			Schema:      json.RawMessage(`{"type":"object","properties":{"q":{"type":"string"}}}`),
+		}},
+		Messages: []Message{
+			{Role: "user", Parts: []Part{
+				{Kind: KText, Text: "look at this <tag> & 中文 🚀"},
+				{Kind: KImage, Image: &ImagePart{MimeType: "image/png", Data: "iVBORw=="}, CacheControl: json.RawMessage(`{"type":"ephemeral"}`)},
+				{Kind: KImage, Image: &ImagePart{URL: "https://example.com/a.png", MimeType: "image/png", Detail: "high"}},
+			}},
+			{Role: "assistant", Parts: []Part{
+				{Kind: KThinking, Text: "pondering \"deeply\"", Signature: "sig_1", SignedBy: PAnthropic},
+				{Kind: KToolCall, Call: ToolCall{ID: "call_ok", Name: "fn_1", Arguments: `{"q":"hi"}`}},
+				{Kind: KToolCall, Call: ToolCall{ID: "call_bad", Name: "fn_1", Arguments: `not-json`}},
+			}},
+			{Role: "tool", Parts: []Part{
+				{Kind: KToolResult, Result: ToolResult{ID: "call_ok", Name: "fn_1", Content: "", IsError: true}},
+				{Kind: KToolResult, Result: ToolResult{ID: "call_bad", Name: "fn_1", Content: "err \"msg\"\nline2"}},
+			}},
+		},
+	}
+
+	for _, p := range protos() {
+		wire, err := Build(p, req)
+		if err != nil {
+			t.Fatalf("Build(%s) failed: %v", p, err)
+		}
+		if !json.Valid(wire) {
+			t.Fatalf("Build(%s) produced invalid JSON:\n%s", p, wire)
+		}
+		parsed, err := Parse(p, wire)
+		if err != nil {
+			t.Fatalf("Parse(%s, Build) failed: %v\nwire:\n%s", p, err, wire)
+		}
+		if p != PGemini && parsed.Model != "edge-model" {
+			t.Fatalf("%s model mismatch: %q", p, parsed.Model)
+		}
+		if img := meshFind(parsed, KImage); img == nil || img.Image == nil || img.Image.Data != "iVBORw==" {
+			t.Fatalf("%s base64 image lost in edge roundtrip", p)
+		}
+	}
+
+	// Empty messages and empty-role messages must emit valid JSON arrays.
+	for _, edgeReq := range []*Request{
+		{Model: "m"},
+		{Model: "m", Messages: []Message{
+			{Role: "", Parts: []Part{{Kind: KText, Text: "a"}}},
+			{Role: "user", Parts: []Part{{Kind: KText, Text: "b"}}},
+		}},
+	} {
+		for _, p := range protos() {
+			wire, err := Build(p, edgeReq)
+			if err != nil || !json.Valid(wire) {
+				t.Fatalf("Build edge %s invalid: err=%v json=%s", p, err, wire)
+			}
+			if _, err := Parse(p, wire); err != nil {
+				t.Fatalf("Parse edge %s failed: %v", p, err)
+			}
+		}
+	}
+}

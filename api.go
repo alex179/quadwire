@@ -189,7 +189,7 @@ func (g *Gateway) buildHandler() http.Handler {
 		var body []byte
 		var err error
 		if r.ContentLength > 0 && r.ContentLength <= maxBytes {
-			buf := bytes.NewBuffer(make([]byte, 0, r.ContentLength))
+			buf := bytes.NewBuffer(make([]byte, 0, r.ContentLength+bytes.MinRead))
 			_, err = io.Copy(buf, r.Body)
 			body = buf.Bytes()
 		} else {

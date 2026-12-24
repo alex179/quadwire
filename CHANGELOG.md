@@ -1,5 +1,28 @@
 # Changelog
 
+## v0.2.2: 2026-12-24
+
+### Large-Context & Streaming Allocation Compression
+
+- **Eliminated `bytes.Buffer.ReadFrom` doubling trap in `api.go`**: pre-sized
+  known-length request buffers with `ContentLength + bytes.MinRead`, cutting 2M
+  passthrough memory amplification from `3.02x` down to **`1.02x`** (`1.99 GB/s`)
+  and 1M passthrough from `3.04x` down to **`1.04x`** (`2.96 GB/s`).
+- **Single-pass `UnmarshalJSON` across all four `Parse` codecs**: eliminated
+  intermediate `json.RawMessage` copies and redundant decode passes in
+  `parseChat`, `parseAnthropic`, `parseGemini` (including zero-map
+  `unwrapSingleResultJSON` for `{"result":"..."}`), and `parseResponses`.
+- **Direct pre-sized `[]byte` JSON builders across all four `Build` codecs**:
+  replaced `json.Marshal` reflection and buffer doubling in `buildChat`,
+  `buildAnthropic`, `buildGemini`, and `buildResponses` with `estimateBuildBytes`
+  + direct `appendJSONString` assembly. Compressed 2M memory amplification across
+  all four edges (`chat->anthropic`, `anthropic->gemini`, `gemini->responses`,
+  `responses->chat`) from `4.03x-11.55x` down to **`2.94x-3.70x`**.
+- **Low-allocation Chat SSE decoding**: reused cleared `Choices` backing array
+  in `chatStreamDecoder`, dropping 64K-token `chat->anthropic` stream allocations
+  from `11.28 MB / 192k allocs` down to **`1.03 MB / 64k allocs`**
+  (`1.00 alloc/token`) and pushing high-concurrency load past **`10,611 req/s`**.
+
 ## v0.2.1: 2026-12-24
 
 ### Protocol & Streaming Improvements

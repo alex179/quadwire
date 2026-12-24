@@ -112,8 +112,60 @@ type gResp struct {
 	UsageMetadata *gUsage      `json:"usageMetadata,omitempty"`
 }
 
+// Single-pass parse structs used by parseGemini to avoid intermediate raw allocations.
+type gParsedFRResponse struct {
+	text string
+}
+
+func (r *gParsedFRResponse) UnmarshalJSON(data []byte) error {
+	switch firstNonSpace(data) {
+	case '"':
+		return json.Unmarshal(data, &r.text)
+	case '{':
+		if s, ok := unwrapSingleResultJSON(data); ok {
+			r.text = s
+		} else {
+			r.text = string(data)
+		}
+	default:
+		r.text = string(data)
+	}
+	return nil
+}
+
+type gParseFR struct {
+	ID       string            `json:"id,omitempty"`
+	Name     string            `json:"name"`
+	Response gParsedFRResponse `json:"response,omitempty"`
+}
+
+type gParsePart struct {
+	Text             string       `json:"text,omitempty"`
+	Thought          *bool        `json:"thought,omitempty"`
+	ThoughtSignature string       `json:"thoughtSignature,omitempty"`
+	FunctionCall     *gFC         `json:"functionCall,omitempty"`
+	FunctionResponse *gParseFR    `json:"functionResponse,omitempty"`
+	Data             *gInlineData `json:"inlineData,omitempty"`
+	FileData         *gFileData   `json:"fileData,omitempty"`
+}
+
+type gParseContent struct {
+	Role  string       `json:"role,omitempty"`
+	Parts []gParsePart `json:"parts,omitempty"`
+}
+
+type gParseReq struct {
+	Contents          []gParseContent `json:"contents"`
+	SystemInstruction *gParseContent  `json:"systemInstruction,omitempty"`
+	Tools             []gTool         `json:"tools,omitempty"`
+	ToolConfig        *gToolConfig    `json:"toolConfig,omitempty"`
+	GenerationConfig  *gGenCfg        `json:"generationConfig,omitempty"`
+	SafetySettings    json.RawMessage `json:"safetySettings,omitempty"`
+	CachedContent     string          `json:"cachedContent,omitempty"`
+}
+
 func parseGemini(body []byte) (*Request, error) {
-	var r gReq
+	var r gParseReq
 	if err := json.Unmarshal(body, &r); err != nil {
 		return nil, err
 	}
@@ -168,7 +220,7 @@ func parseGemini(body []byte) (*Request, error) {
 		if c.Role == "model" {
 			role = "assistant"
 		}
-		msg := Message{Role: role}
+		msg := Message{Role: role, Parts: make([]Part, 0, len(c.Parts))}
 		for _, p := range c.Parts {
 			switch {
 			case p.FunctionCall != nil:
@@ -178,19 +230,7 @@ func parseGemini(body []byte) (*Request, error) {
 				}
 				msg.Parts = append(msg.Parts, Part{Kind: KToolCall, Call: ToolCall{ID: p.FunctionCall.ID, Name: p.FunctionCall.Name, Arguments: args}})
 			case p.FunctionResponse != nil:
-				content := string(p.FunctionResponse.Response)
-				var s string
-				if json.Unmarshal(p.FunctionResponse.Response, &s) == nil {
-					content = s
-				} else {
-					var obj map[string]json.RawMessage
-					if json.Unmarshal(p.FunctionResponse.Response, &obj) == nil && len(obj) == 1 {
-						if rawRes, ok := obj["result"]; ok && json.Unmarshal(rawRes, &s) == nil {
-							content = s
-						}
-					}
-				}
-				msg.Parts = append(msg.Parts, Part{Kind: KToolResult, Result: ToolResult{ID: p.FunctionResponse.ID, Name: p.FunctionResponse.Name, Content: content}})
+				msg.Parts = append(msg.Parts, Part{Kind: KToolResult, Result: ToolResult{ID: p.FunctionResponse.ID, Name: p.FunctionResponse.Name, Content: p.FunctionResponse.Response.text}})
 			case p.Data != nil:
 				msg.Parts = append(msg.Parts, Part{
 					Kind:   KImage,
@@ -216,127 +256,324 @@ func parseGemini(body []byte) (*Request, error) {
 	return req, nil
 }
 
-func buildGemini(r *Request) ([]byte, error) {
-	out := gReq{
-		SafetySettings: r.SafetySettings,
-		CachedContent:  r.CachedContent,
-	}
-	callIDToName := map[string]string{}
-	for _, m := range r.Messages {
-		for _, p := range m.Parts {
-			if p.Kind == KToolCall && p.Call.ID != "" && p.Call.Name != "" {
-				callIDToName[p.Call.ID] = p.Call.Name
+func geminiMsgHasParts(parts []Part) bool {
+	for _, p := range parts {
+		switch p.Kind {
+		case KText, KThinking, KToolCall, KToolResult:
+			return true
+		case KImage:
+			if p.Image != nil && (p.Image.Data != "" || p.Image.URL != "") {
+				return true
 			}
 		}
 	}
-	var sysParts []gPart
+	return false
+}
+
+func buildGemini(r *Request) ([]byte, error) {
+	var callIDToName map[string]string
+	resolveCallName := func(id string) string {
+		if id == "" {
+			return "tool"
+		}
+		if callIDToName == nil {
+			callIDToName = make(map[string]string)
+			for _, m := range r.Messages {
+				for _, p := range m.Parts {
+					if p.Kind == KToolCall && p.Call.ID != "" && p.Call.Name != "" {
+						callIDToName[p.Call.ID] = p.Call.Name
+					}
+				}
+			}
+		}
+		if name := callIDToName[id]; name != "" {
+			return name
+		}
+		return "tool"
+	}
+
+	buf := make([]byte, 0, estimateBuildBytes(r))
+	buf = append(buf, '{')
+	first := true
+
+	buf = appendJSONFieldKey(buf, "contents", &first)
+	buf = append(buf, '[')
+	cFirst := true
+	hasSys := false
 	for _, p := range r.System {
 		if p.Kind == KText && p.Text != "" {
-			sysParts = append(sysParts, gPart{Text: p.Text})
+			hasSys = true
+			break
 		}
 	}
-	for _, t := range r.Tools {
-		if len(out.Tools) == 0 {
-			out.Tools = append(out.Tools, gTool{})
-		}
-		out.Tools[0].FunctionDeclarations = append(out.Tools[0].FunctionDeclarations, gDecl{Name: t.Name, Description: t.Description, Parameters: t.Schema})
-	}
-	if r.ToolChoice != nil {
-		out.ToolConfig = geminiToolConfigOf(r.ToolChoice)
-	}
-	respMime, respSchema := buildGeminiResponseSchema(r)
-	gc := &gGenCfg{
-		Temperature:      r.Temperature,
-		TopP:             r.TopP,
-		TopK:             r.TopK,
-		Seed:             r.Seed,
-		PresencePenalty:  r.PresencePenalty,
-		FrequencyPenalty: r.FrequencyPenalty,
-		StopSequences:    stopSequencesArray(r.Stop),
-		ResponseMimeType: respMime,
-		ResponseSchema:   respSchema,
-		ServiceTier:      r.ServiceTier,
-	}
-	if r.MaxTokens > 0 {
-		maxT := r.MaxTokens
-		gc.MaxOutputTokens = &maxT
-	}
-	level := r.ThinkingLevel
-	if level == "" && r.Reasoning != "" {
-		level = normThinkingLevel(r.Reasoning)
-	}
-	if r.ThinkingBudget > 0 || level != "" || r.IncludeThoughts {
-		tc := &gThinkingCfg{
-			ThinkingLevel:   level,
-			IncludeThoughts: r.IncludeThoughts,
-		}
-		if r.ThinkingBudget > 0 {
-			budget := r.ThinkingBudget
-			tc.ThinkingBudget = &budget
-		}
-		gc.ThinkingConfig = tc
-	}
-	if gc.Temperature != nil || gc.TopP != nil || gc.TopK != nil || gc.Seed != nil || gc.PresencePenalty != nil || gc.FrequencyPenalty != nil || len(gc.StopSequences) > 0 || gc.ResponseMimeType != "" || len(gc.ResponseSchema) > 0 || gc.ServiceTier != "" || gc.ThinkingConfig != nil || gc.MaxOutputTokens != nil {
-		out.GenerationConfig = gc
-	}
-	out.Contents = make([]gContent, 0, len(r.Messages))
 	for _, m := range r.Messages {
 		if m.Role == "system" || m.Role == "developer" {
-			for _, p := range m.Parts {
-				if p.Kind == KText && p.Text != "" {
-					sysParts = append(sysParts, gPart{Text: p.Text})
+			if !hasSys {
+				for _, p := range m.Parts {
+					if p.Kind == KText && p.Text != "" {
+						hasSys = true
+						break
+					}
 				}
 			}
 			continue
 		}
-		c := gContent{Role: "user"}
-		if m.Role == "assistant" {
-			c.Role = "model"
+		if !geminiMsgHasParts(m.Parts) {
+			continue
 		}
+		if !cFirst {
+			buf = append(buf, ',')
+		} else {
+			cFirst = false
+		}
+		role := "user"
+		if m.Role == "assistant" {
+			role = "model"
+		}
+		buf = append(buf, `{"role":`...)
+		buf = appendJSONString(buf, role)
+		buf = append(buf, `,"parts":[`...)
+		pFirst := true
 		for _, p := range m.Parts {
 			switch p.Kind {
 			case KText:
-				c.Parts = append(c.Parts, gPart{Text: p.Text})
+				if !pFirst {
+					buf = append(buf, ',')
+				} else {
+					pFirst = false
+				}
+				if p.Text != "" {
+					buf = append(buf, `{"text":`...)
+					buf = appendJSONString(buf, p.Text)
+					buf = append(buf, '}')
+				} else {
+					buf = append(buf, "{}"...)
+				}
 			case KImage:
-				if p.Image != nil {
-					if p.Image.Data != "" {
-						mime := p.Image.MimeType
-						if mime == "" {
-							mime = "image/png"
-						}
-						c.Parts = append(c.Parts, gPart{Data: &gInlineData{MimeType: mime, Data: p.Image.Data}})
-					} else if p.Image.URL != "" {
-						c.Parts = append(c.Parts, gPart{FileData: &gFileData{MimeType: p.Image.MimeType, FileURI: p.Image.URL}})
+				if p.Image == nil || (p.Image.Data == "" && p.Image.URL == "") {
+					continue
+				}
+				if !pFirst {
+					buf = append(buf, ',')
+				} else {
+					pFirst = false
+				}
+				if p.Image.Data != "" {
+					mime := p.Image.MimeType
+					if mime == "" {
+						mime = "image/png"
 					}
+					buf = append(buf, `{"inlineData":{"mimeType":`...)
+					buf = appendJSONString(buf, mime)
+					buf = append(buf, `,"data":`...)
+					buf = appendJSONString(buf, p.Image.Data)
+					buf = append(buf, "}}"...)
+				} else {
+					buf = append(buf, `{"fileData":{`...)
+					fFirst := true
+					if p.Image.MimeType != "" {
+						buf = appendJSONStringField(buf, "mimeType", p.Image.MimeType, &fFirst)
+					}
+					buf = appendJSONStringField(buf, "fileUri", p.Image.URL, &fFirst)
+					buf = append(buf, "}}"...)
 				}
 			case KThinking:
-				tr := true
+				if !pFirst {
+					buf = append(buf, ',')
+				} else {
+					pFirst = false
+				}
 				sig := ""
 				if p.SignedBy == "" || p.SignedBy == PGemini {
 					sig = p.Signature
 				}
-				c.Parts = append(c.Parts, gPart{Text: p.Text, Thought: &tr, ThoughtSignature: sig})
+				buf = append(buf, `{"thought":true`...)
+				if p.Text != "" {
+					buf = append(buf, `,"text":`...)
+					buf = appendJSONString(buf, p.Text)
+				}
+				if sig != "" {
+					buf = append(buf, `,"thoughtSignature":`...)
+					buf = appendJSONString(buf, sig)
+				}
+				buf = append(buf, '}')
 			case KToolCall:
-				c.Parts = append(c.Parts, gPart{FunctionCall: &gFC{ID: p.Call.ID, Name: p.Call.Name, Args: validJSONObject(p.Call.Arguments)}})
+				if !pFirst {
+					buf = append(buf, ',')
+				} else {
+					pFirst = false
+				}
+				buf = append(buf, `{"functionCall":{`...)
+				fcFirst := true
+				if p.Call.ID != "" {
+					buf = appendJSONStringField(buf, "id", p.Call.ID, &fcFirst)
+				}
+				buf = appendJSONStringField(buf, "name", p.Call.Name, &fcFirst)
+				buf = appendJSONFieldKey(buf, "args", &fcFirst)
+				buf = appendJSONValidObject(buf, p.Call.Arguments)
+				buf = append(buf, "}}"...)
 			case KToolResult:
+				if !pFirst {
+					buf = append(buf, ',')
+				} else {
+					pFirst = false
+				}
 				name := p.Result.Name
 				if name == "" {
-					name = callIDToName[p.Result.ID]
+					name = resolveCallName(p.Result.ID)
 				}
-				if name == "" {
-					name = "tool"
+				buf = append(buf, `{"functionResponse":{`...)
+				frFirst := true
+				if p.Result.ID != "" {
+					buf = appendJSONStringField(buf, "id", p.Result.ID, &frFirst)
 				}
-				c.Parts = append(c.Parts, gPart{FunctionResponse: &gFR{ID: p.Result.ID, Name: name, Response: validJSONObjectOrWrap(p.Result.Content)}})
+				buf = appendJSONStringField(buf, "name", name, &frFirst)
+				buf = appendJSONFieldKey(buf, "response", &frFirst)
+				buf = appendJSONValidObjectOrWrap(buf, p.Result.Content)
+				buf = append(buf, "}}"...)
 			}
 		}
-		if len(c.Parts) > 0 {
-			out.Contents = append(out.Contents, c)
+		buf = append(buf, "]}"...)
+	}
+	buf = append(buf, ']')
+
+	if hasSys {
+		buf = appendJSONFieldKey(buf, "systemInstruction", &first)
+		buf = append(buf, `{"role":"user","parts":[`...)
+		sFirst := true
+		for _, p := range r.System {
+			if p.Kind == KText && p.Text != "" {
+				if !sFirst {
+					buf = append(buf, ',')
+				} else {
+					sFirst = false
+				}
+				buf = append(buf, `{"text":`...)
+				buf = appendJSONString(buf, p.Text)
+				buf = append(buf, '}')
+			}
+		}
+		for _, m := range r.Messages {
+			if m.Role == "system" || m.Role == "developer" {
+				for _, p := range m.Parts {
+					if p.Kind == KText && p.Text != "" {
+						if !sFirst {
+							buf = append(buf, ',')
+						} else {
+							sFirst = false
+						}
+						buf = append(buf, `{"text":`...)
+						buf = appendJSONString(buf, p.Text)
+						buf = append(buf, '}')
+					}
+				}
+			}
+		}
+		buf = append(buf, "]}"...)
+	}
+
+	if len(r.Tools) > 0 {
+		buf = appendJSONFieldKey(buf, "tools", &first)
+		buf = append(buf, `[{"functionDeclarations":[`...)
+		for i, t := range r.Tools {
+			if i > 0 {
+				buf = append(buf, ',')
+			}
+			buf = append(buf, `{"name":`...)
+			buf = appendJSONString(buf, t.Name)
+			if t.Description != "" {
+				buf = append(buf, `,"description":`...)
+				buf = appendJSONString(buf, t.Description)
+			}
+			if sc := bytes.TrimSpace(t.Schema); len(sc) > 0 && json.Valid(sc) {
+				buf = append(buf, `,"parameters":`...)
+				buf = append(buf, sc...)
+			}
+			buf = append(buf, '}')
+		}
+		buf = append(buf, "]}]"...)
+	}
+
+	if r.ToolChoice != nil {
+		if tc := geminiToolConfigOf(r.ToolChoice); tc != nil {
+			var err error
+			buf, err = appendJSONMarshalField(buf, "toolConfig", tc, &first)
+			if err != nil {
+				return nil, err
+			}
 		}
 	}
-	if len(sysParts) > 0 {
-		out.SystemInstruction = &gContent{Role: "user", Parts: sysParts}
+
+	respMime, respSchema := buildGeminiResponseSchema(r)
+	stopArr := stopSequencesArray(r.Stop)
+	level := r.ThinkingLevel
+	if level == "" && r.Reasoning != "" {
+		level = normThinkingLevel(r.Reasoning)
 	}
-	return json.Marshal(out)
+	hasThinkingCfg := r.ThinkingBudget > 0 || level != "" || r.IncludeThoughts
+	hasGenCfg := r.Temperature != nil || r.TopP != nil || r.TopK != nil || r.Seed != nil ||
+		r.PresencePenalty != nil || r.FrequencyPenalty != nil || len(stopArr) > 0 ||
+		respMime != "" || len(respSchema) > 0 || r.ServiceTier != "" ||
+		hasThinkingCfg || r.MaxTokens > 0
+
+	if hasGenCfg {
+		buf = appendJSONFieldKey(buf, "generationConfig", &first)
+		buf = append(buf, '{')
+		gFirst := true
+		if r.MaxTokens > 0 {
+			buf = appendJSONIntValField(buf, "maxOutputTokens", r.MaxTokens, &gFirst)
+		}
+		var err error
+		buf, err = appendJSONFloatField(buf, "temperature", r.Temperature, &gFirst)
+		if err != nil {
+			return nil, err
+		}
+		buf, err = appendJSONFloatField(buf, "topP", r.TopP, &gFirst)
+		if err != nil {
+			return nil, err
+		}
+		buf = appendJSONIntField(buf, "topK", r.TopK, &gFirst)
+		buf = appendJSONIntField(buf, "seed", r.Seed, &gFirst)
+		buf, err = appendJSONFloatField(buf, "presencePenalty", r.PresencePenalty, &gFirst)
+		if err != nil {
+			return nil, err
+		}
+		buf, err = appendJSONFloatField(buf, "frequencyPenalty", r.FrequencyPenalty, &gFirst)
+		if err != nil {
+			return nil, err
+		}
+		buf = appendJSONRawField(buf, "stopSequences", stopArr, &gFirst)
+		if respMime != "" {
+			buf = appendJSONStringField(buf, "responseMimeType", respMime, &gFirst)
+		}
+		buf = appendJSONRawField(buf, "responseSchema", respSchema, &gFirst)
+		if r.ServiceTier != "" {
+			buf = appendJSONStringField(buf, "serviceTier", r.ServiceTier, &gFirst)
+		}
+		if hasThinkingCfg {
+			buf = appendJSONFieldKey(buf, "thinkingConfig", &gFirst)
+			buf = append(buf, '{')
+			tcFirst := true
+			if r.ThinkingBudget > 0 {
+				buf = appendJSONIntValField(buf, "thinkingBudget", r.ThinkingBudget, &tcFirst)
+			}
+			if level != "" {
+				buf = appendJSONStringField(buf, "thinkingLevel", level, &tcFirst)
+			}
+			if r.IncludeThoughts {
+				buf = appendJSONBoolValField(buf, "includeThoughts", true, &tcFirst)
+			}
+			buf = append(buf, '}')
+		}
+		buf = append(buf, '}')
+	}
+
+	buf = appendJSONRawField(buf, "safetySettings", r.SafetySettings, &first)
+	if r.CachedContent != "" {
+		buf = appendJSONStringField(buf, "cachedContent", r.CachedContent, &first)
+	}
+	buf = append(buf, '}')
+	return buf, nil
 }
 
 type geminiStreamDecoder struct {

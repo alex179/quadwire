@@ -341,6 +341,47 @@ func BenchmarkContext_ParseBuild(b *testing.B) {
 	}
 }
 
+func BenchmarkContext_ParseBuild_AllEdges(b *testing.B) {
+	edges := []struct{ src, dst string }{
+		{PChat, PAnthropic},
+		{PAnthropic, PGemini},
+		{PGemini, PResponses},
+		{PResponses, PChat},
+	}
+	for _, tier := range modelContextTiers[3:] { // 1M, 2M
+		baseBody := buildContextRequest(tier.targetBytes, true)
+		baseIR, err := Parse(PChat, baseBody)
+		if err != nil {
+			b.Fatal(err)
+		}
+		inputs := map[string][]byte{PChat: baseBody}
+		for _, p := range []string{PAnthropic, PGemini, PResponses} {
+			w, err := Build(p, baseIR)
+			if err != nil {
+				b.Fatal(err)
+			}
+			inputs[p] = w
+		}
+		for _, edge := range edges {
+			inWire := inputs[edge.src]
+			b.Run(tier.name+"/"+edge.src+"->"+edge.dst, func(b *testing.B) {
+				b.SetBytes(int64(len(inWire)))
+				b.ReportAllocs()
+				b.ResetTimer()
+				for b.Loop() {
+					req, err := Parse(edge.src, inWire)
+					if err != nil {
+						b.Fatal(err)
+					}
+					if _, err := Build(edge.dst, req); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+		}
+	}
+}
+
 func BenchmarkContext_Passthrough(b *testing.B) {
 	sse64 := buildBenchChatSSE(64)
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

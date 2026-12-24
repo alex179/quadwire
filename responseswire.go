@@ -67,18 +67,56 @@ type rReq struct {
 	Stream             bool            `json:"stream,omitempty"`
 }
 
-// Single-pass output structs used by buildResponses to avoid double JSON encoding.
-type rOutContentPart struct {
-	Type     string `json:"type"`
-	Text     string `json:"text,omitempty"`
-	ImageURL string `json:"image_url,omitempty"`
-	Detail   string `json:"detail,omitempty"`
+// Single-pass parse structs used by parseResponses to avoid intermediate json.RawMessage copies.
+type rParseContent struct {
+	text  string
+	parts []Part
+	isArr bool
 }
 
-type rOutItem struct {
+func (c *rParseContent) UnmarshalJSON(data []byte) error {
+	switch firstNonSpace(data) {
+	case '"':
+		return json.Unmarshal(data, &c.text)
+	case '[':
+		c.isArr = true
+		var parts []rContentPart
+		if err := json.Unmarshal(data, &parts); err != nil {
+			return err
+		}
+		c.parts = make([]Part, 0, len(parts))
+		var sb strings.Builder
+		for _, p := range parts {
+			switch p.Type {
+			case "input_text", "output_text", "text":
+				if p.Text != "" {
+					sb.WriteString(p.Text)
+					c.parts = append(c.parts, Part{Kind: KText, Text: p.Text})
+				}
+			case "input_image":
+				var imgURL string
+				if json.Unmarshal(p.ImageURL, &imgURL) != nil {
+					var obj struct {
+						URL string `json:"url"`
+					}
+					if json.Unmarshal(p.ImageURL, &obj) == nil {
+						imgURL = obj.URL
+					}
+				}
+				if imgURL != "" {
+					c.parts = append(c.parts, Part{Kind: KImage, Image: parseImageURL(imgURL, p.Detail)})
+				}
+			}
+		}
+		c.text = sb.String()
+	}
+	return nil
+}
+
+type rParseItem struct {
 	Type      string         `json:"type"`
 	Role      string         `json:"role,omitempty"`
-	Content   any            `json:"content,omitempty"`
+	Content   rParseContent  `json:"content,omitempty"`
 	CallID    string         `json:"call_id,omitempty"`
 	Name      string         `json:"name,omitempty"`
 	Arguments string         `json:"arguments,omitempty"`
@@ -86,7 +124,24 @@ type rOutItem struct {
 	Summary   []rSummaryPart `json:"summary,omitempty"`
 }
 
-type rOutReq struct {
+type rParseInput struct {
+	text  string
+	items []rParseItem
+	isArr bool
+}
+
+func (in *rParseInput) UnmarshalJSON(data []byte) error {
+	switch firstNonSpace(data) {
+	case '"':
+		return json.Unmarshal(data, &in.text)
+	case '[':
+		in.isArr = true
+		return json.Unmarshal(data, &in.items)
+	}
+	return nil
+}
+
+type rParseReq struct {
 	Model             string          `json:"model"`
 	Instructions      string          `json:"instructions,omitempty"`
 	ParallelToolCalls *bool           `json:"parallel_tool_calls,omitempty"`
@@ -99,14 +154,14 @@ type rOutReq struct {
 		Format    json.RawMessage `json:"format,omitempty"`
 		Verbosity string          `json:"verbosity,omitempty"`
 	} `json:"text,omitempty"`
-	Input              []rOutItem `json:"input"`
-	Tools              []rTool    `json:"tools,omitempty"`
-	ToolChoice         any        `json:"tool_choice,omitempty"`
-	MaxOutputTokens    *int       `json:"max_output_tokens,omitempty"`
-	PreviousResponseID string     `json:"previous_response_id,omitempty"`
-	Store              *bool      `json:"store,omitempty"`
-	User               string     `json:"user,omitempty"`
-	Stream             bool       `json:"stream,omitempty"`
+	Input              rParseInput `json:"input"`
+	Tools              []rTool     `json:"tools,omitempty"`
+	ToolChoice         any         `json:"tool_choice,omitempty"`
+	MaxOutputTokens    *int        `json:"max_output_tokens,omitempty"`
+	PreviousResponseID string      `json:"previous_response_id,omitempty"`
+	Store              *bool       `json:"store,omitempty"`
+	User               string      `json:"user,omitempty"`
+	Stream             bool        `json:"stream,omitempty"`
 }
 
 type rUsageDetails struct {
@@ -196,7 +251,7 @@ func parseResponsesContentParts(raw json.RawMessage) []Part {
 }
 
 func parseResponses(body []byte) (*Request, error) {
-	var r rReq
+	var r rParseReq
 	if err := json.Unmarshal(body, &r); err != nil {
 		return nil, err
 	}
@@ -235,16 +290,14 @@ func parseResponses(body []byte) (*Request, error) {
 			}
 		}
 	}
-	var items []rItem
-	var flat string
-	if json.Unmarshal(r.Input, &items) != nil {
-		if json.Unmarshal(r.Input, &flat) == nil && flat != "" {
-			req.Messages = append(req.Messages, Message{Role: "user", Parts: []Part{{Kind: KText, Text: flat}}})
+	if !r.Input.isArr {
+		if r.Input.text != "" {
+			req.Messages = append(req.Messages, Message{Role: "user", Parts: []Part{{Kind: KText, Text: r.Input.text}}})
 		}
 		return req, nil
 	}
-	req.Messages = make([]Message, 0, len(items))
-	for _, it := range items {
+	req.Messages = make([]Message, 0, len(r.Input.items))
+	for _, it := range r.Input.items {
 		switch it.Type {
 		case "message":
 			role := "user"
@@ -252,13 +305,18 @@ func parseResponses(body []byte) (*Request, error) {
 				role = it.Role
 			}
 			if role == "system" || role == "developer" {
-				if t := cwContentText(it.Content); t != "" {
-					req.System = append(req.System, Part{Kind: KText, Text: t})
+				if it.Content.text != "" {
+					req.System = append(req.System, Part{Kind: KText, Text: it.Content.text})
 				}
 				continue
 			}
-			msg := Message{Role: role, Parts: parseResponsesContentParts(it.Content)}
-			req.Messages = append(req.Messages, msg)
+			var parts []Part
+			if it.Content.isArr {
+				parts = it.Content.parts
+			} else if it.Content.text != "" {
+				parts = []Part{{Kind: KText, Text: it.Content.text}}
+			}
+			req.Messages = append(req.Messages, Message{Role: role, Parts: parts})
 		case "function_call":
 			req.Messages = append(req.Messages, Message{Role: "assistant", Parts: []Part{{Kind: KToolCall, Call: ToolCall{ID: it.CallID, Name: it.Name, Arguments: it.Arguments}}}})
 		case "function_call_output":
@@ -277,23 +335,40 @@ func parseResponses(body []byte) (*Request, error) {
 	return req, nil
 }
 
+func appendResponsesCallOutput(buf []byte, p Part, itemFirst *bool) []byte {
+	if !*itemFirst {
+		buf = append(buf, ',')
+	} else {
+		*itemFirst = false
+	}
+	buf = append(buf, `{"type":"function_call_output"`...)
+	if p.Result.ID != "" {
+		buf = append(buf, `,"call_id":`...)
+		buf = appendJSONString(buf, p.Result.ID)
+	}
+	if p.Result.Content != "" {
+		buf = append(buf, `,"output":`...)
+		buf = appendJSONString(buf, p.Result.Content)
+	}
+	return append(buf, '}')
+}
+
 func buildResponses(r *Request) ([]byte, error) {
 	var instBuf strings.Builder
 	if s := chatJoinText(r.System); s != "" {
 		instBuf.WriteString(s)
 	}
-	out := rOutReq{
-		Model:              r.Model,
-		Stream:             r.Stream,
-		ParallelToolCalls:  r.ParallelToolCalls,
-		Truncation:         r.Truncation,
-		Temperature:        r.Temperature,
-		TopP:               r.TopP,
-		Metadata:           r.Metadata,
-		PreviousResponseID: r.PreviousResponseID,
-		Store:              r.Store,
-		User:               r.User,
+	for _, m := range r.Messages {
+		if m.Role == "system" || m.Role == "developer" {
+			if s := chatJoinText(m.Parts); s != "" {
+				if instBuf.Len() > 0 {
+					instBuf.WriteByte('\n')
+				}
+				instBuf.WriteString(s)
+			}
+		}
 	}
+
 	effort := r.Reasoning
 	if effort == "" && r.ThinkingLevel != "" {
 		effort = normThinkingLevel(r.ThinkingLevel)
@@ -301,91 +376,257 @@ func buildResponses(r *Request) ([]byte, error) {
 	if effort == "" && r.ThinkingBudget > 0 {
 		effort = budgetToEffort(r.ThinkingBudget)
 	}
+
+	buf := make([]byte, 0, estimateBuildBytes(r))
+	buf = append(buf, '{')
+	first := true
+	buf = appendJSONStringField(buf, "model", r.Model, &first)
+	if instBuf.Len() > 0 {
+		buf = appendJSONStringField(buf, "instructions", instBuf.String(), &first)
+	}
+	buf = appendJSONBoolField(buf, "parallel_tool_calls", r.ParallelToolCalls, &first)
+	if r.Truncation != "" {
+		buf = appendJSONStringField(buf, "truncation", r.Truncation, &first)
+	}
+	var err error
+	buf, err = appendJSONFloatField(buf, "temperature", r.Temperature, &first)
+	if err != nil {
+		return nil, err
+	}
+	buf, err = appendJSONFloatField(buf, "top_p", r.TopP, &first)
+	if err != nil {
+		return nil, err
+	}
+	buf = appendJSONRawField(buf, "metadata", r.Metadata, &first)
 	if effort != "" || r.ReasoningSummary != "" {
-		out.Reasoning = &rReasoningCfg{Effort: effort, Summary: r.ReasoningSummary}
-	}
-	fmtJSON := buildResponsesTextFormat(r)
-	if len(fmtJSON) > 0 || r.TextVerbosity != "" {
-		out.Text = &struct {
-			Format    json.RawMessage `json:"format,omitempty"`
-			Verbosity string          `json:"verbosity,omitempty"`
-		}{Format: fmtJSON, Verbosity: r.TextVerbosity}
-	}
-	if r.MaxTokens > 0 {
-		maxT := r.MaxTokens
-		out.MaxOutputTokens = &maxT
-	}
-	if r.ToolChoice != nil {
-		out.ToolChoice = convertToolChoice(r.ToolChoice, PResponses)
-	}
-	if len(r.Tools) > 0 {
-		out.Tools = make([]rTool, 0, len(r.Tools))
-		for _, t := range r.Tools {
-			out.Tools = append(out.Tools, rTool{Type: "function", Name: t.Name, Description: t.Description, Parameters: t.Schema})
+		buf = appendJSONFieldKey(buf, "reasoning", &first)
+		buf = append(buf, '{')
+		rFirst := true
+		if effort != "" {
+			buf = appendJSONStringField(buf, "effort", effort, &rFirst)
 		}
+		if r.ReasoningSummary != "" {
+			buf = appendJSONStringField(buf, "summary", r.ReasoningSummary, &rFirst)
+		}
+		buf = append(buf, '}')
 	}
-	items := make([]rOutItem, 0, len(r.Messages))
+	if fmtJSON := buildResponsesTextFormat(r); len(fmtJSON) > 0 || r.TextVerbosity != "" {
+		buf = appendJSONFieldKey(buf, "text", &first)
+		buf = append(buf, '{')
+		tFirst := true
+		buf = appendJSONRawField(buf, "format", fmtJSON, &tFirst)
+		if r.TextVerbosity != "" {
+			buf = appendJSONStringField(buf, "verbosity", r.TextVerbosity, &tFirst)
+		}
+		buf = append(buf, '}')
+	}
+
+	buf = appendJSONFieldKey(buf, "input", &first)
+	buf = append(buf, '[')
+	itemFirst := true
 	for _, m := range r.Messages {
 		switch m.Role {
 		case "system", "developer":
-			if s := chatJoinText(m.Parts); s != "" {
-				if instBuf.Len() > 0 {
-					instBuf.WriteByte('\n')
-				}
-				instBuf.WriteString(s)
-			}
+			continue
 		case "tool":
 			for _, p := range m.Parts {
-				items = append(items, rOutItem{Type: "function_call_output", CallID: p.Result.ID, Output: p.Result.Content})
+				buf = appendResponsesCallOutput(buf, p, &itemFirst)
 			}
 		default:
-			var calls []rOutItem
-			var think []rSummaryPart
-			var cparts []rOutContentPart
-			var hasImage bool
-			var textBuf strings.Builder
+			var hasImage, hasThink, hasCalls bool
+			textParts := 0
+			singleText := ""
 			for _, p := range m.Parts {
 				switch p.Kind {
 				case KText:
-					textBuf.WriteString(p.Text)
 					if p.Text != "" {
-						cparts = append(cparts, rOutContentPart{Type: "input_text", Text: p.Text})
+						textParts++
+						singleText = p.Text
 					}
 				case KImage:
-					if p.Image != nil {
-						if uri := p.Image.DataURI(); uri != "" {
-							hasImage = true
-							cparts = append(cparts, rOutContentPart{
-								Type:     "input_image",
-								ImageURL: uri,
-								Detail:   p.Image.Detail,
-							})
-						}
+					if p.Image != nil && (p.Image.Data != "" || p.Image.URL != "") {
+						hasImage = true
 					}
-				case KToolCall:
-					calls = append(calls, rOutItem{Type: "function_call", CallID: p.Call.ID, Name: p.Call.Name, Arguments: p.Call.Arguments})
-				case KToolResult:
-					items = append(items, rOutItem{Type: "function_call_output", CallID: p.Result.ID, Output: p.Result.Content})
 				case KThinking:
 					if p.Text != "" {
-						think = append(think, rSummaryPart{Type: "summary_text", Text: p.Text})
+						hasThink = true
 					}
+				case KToolCall:
+					hasCalls = true
+				case KToolResult:
+					buf = appendResponsesCallOutput(buf, p, &itemFirst)
 				}
 			}
-			if len(think) > 0 {
-				items = append(items, rOutItem{Type: "reasoning", Summary: think})
+			if hasThink {
+				if !itemFirst {
+					buf = append(buf, ',')
+				} else {
+					itemFirst = false
+				}
+				buf = append(buf, `{"type":"reasoning","summary":[`...)
+				sFirst := true
+				for _, p := range m.Parts {
+					if p.Kind == KThinking && p.Text != "" {
+						if !sFirst {
+							buf = append(buf, ',')
+						} else {
+							sFirst = false
+						}
+						buf = append(buf, `{"type":"summary_text","text":`...)
+						buf = appendJSONString(buf, p.Text)
+						buf = append(buf, '}')
+					}
+				}
+				buf = append(buf, "]}"...)
 			}
 			if hasImage {
-				items = append(items, rOutItem{Type: "message", Role: m.Role, Content: cparts})
-			} else if textBuf.Len() > 0 {
-				items = append(items, rOutItem{Type: "message", Role: m.Role, Content: textBuf.String()})
+				if !itemFirst {
+					buf = append(buf, ',')
+				} else {
+					itemFirst = false
+				}
+				buf = append(buf, `{"type":"message","role":`...)
+				buf = appendJSONString(buf, m.Role)
+				buf = append(buf, `,"content":[`...)
+				cpFirst := true
+				for _, p := range m.Parts {
+					switch p.Kind {
+					case KText:
+						if p.Text != "" {
+							if !cpFirst {
+								buf = append(buf, ',')
+							} else {
+								cpFirst = false
+							}
+							buf = append(buf, `{"type":"input_text","text":`...)
+							buf = appendJSONString(buf, p.Text)
+							buf = append(buf, '}')
+						}
+					case KImage:
+						if p.Image == nil {
+							continue
+						}
+						if uri := p.Image.DataURI(); uri != "" {
+							if !cpFirst {
+								buf = append(buf, ',')
+							} else {
+								cpFirst = false
+							}
+							buf = append(buf, `{"type":"input_image","image_url":`...)
+							buf = appendJSONString(buf, uri)
+							if p.Image.Detail != "" {
+								buf = append(buf, `,"detail":`...)
+								buf = appendJSONString(buf, p.Image.Detail)
+							}
+							buf = append(buf, '}')
+						}
+					}
+				}
+				buf = append(buf, "]}"...)
+			} else if textParts == 1 {
+				if !itemFirst {
+					buf = append(buf, ',')
+				} else {
+					itemFirst = false
+				}
+				buf = append(buf, `{"type":"message","role":`...)
+				buf = appendJSONString(buf, m.Role)
+				buf = append(buf, `,"content":`...)
+				buf = appendJSONString(buf, singleText)
+				buf = append(buf, '}')
+			} else if textParts > 1 {
+				var sb strings.Builder
+				for _, p := range m.Parts {
+					if p.Kind == KText && p.Text != "" {
+						sb.WriteString(p.Text)
+					}
+				}
+				if !itemFirst {
+					buf = append(buf, ',')
+				} else {
+					itemFirst = false
+				}
+				buf = append(buf, `{"type":"message","role":`...)
+				buf = appendJSONString(buf, m.Role)
+				buf = append(buf, `,"content":`...)
+				buf = appendJSONString(buf, sb.String())
+				buf = append(buf, '}')
 			}
-			items = append(items, calls...)
+			if hasCalls {
+				for _, p := range m.Parts {
+					if p.Kind != KToolCall {
+						continue
+					}
+					if !itemFirst {
+						buf = append(buf, ',')
+					} else {
+						itemFirst = false
+					}
+					buf = append(buf, `{"type":"function_call"`...)
+					if p.Call.ID != "" {
+						buf = append(buf, `,"call_id":`...)
+						buf = appendJSONString(buf, p.Call.ID)
+					}
+					if p.Call.Name != "" {
+						buf = append(buf, `,"name":`...)
+						buf = appendJSONString(buf, p.Call.Name)
+					}
+					if p.Call.Arguments != "" {
+						buf = append(buf, `,"arguments":`...)
+						buf = appendJSONString(buf, p.Call.Arguments)
+					}
+					buf = append(buf, '}')
+				}
+			}
 		}
 	}
-	out.Instructions = instBuf.String()
-	out.Input = items
-	return json.Marshal(out)
+	buf = append(buf, ']')
+
+	if len(r.Tools) > 0 {
+		buf = appendJSONFieldKey(buf, "tools", &first)
+		buf = append(buf, '[')
+		for i, t := range r.Tools {
+			if i > 0 {
+				buf = append(buf, ',')
+			}
+			buf = append(buf, `{"type":"function"`...)
+			if t.Name != "" {
+				buf = append(buf, `,"name":`...)
+				buf = appendJSONString(buf, t.Name)
+			}
+			if t.Description != "" {
+				buf = append(buf, `,"description":`...)
+				buf = appendJSONString(buf, t.Description)
+			}
+			if sc := bytes.TrimSpace(t.Schema); len(sc) > 0 && json.Valid(sc) {
+				buf = append(buf, `,"parameters":`...)
+				buf = append(buf, sc...)
+			}
+			buf = append(buf, '}')
+		}
+		buf = append(buf, ']')
+	}
+	if r.ToolChoice != nil {
+		buf, err = appendJSONMarshalField(buf, "tool_choice", convertToolChoice(r.ToolChoice, PResponses), &first)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if r.MaxTokens > 0 {
+		buf = appendJSONIntValField(buf, "max_output_tokens", r.MaxTokens, &first)
+	}
+	if r.PreviousResponseID != "" {
+		buf = appendJSONStringField(buf, "previous_response_id", r.PreviousResponseID, &first)
+	}
+	buf = appendJSONBoolField(buf, "store", r.Store, &first)
+	if r.User != "" {
+		buf = appendJSONStringField(buf, "user", r.User, &first)
+	}
+	if r.Stream {
+		buf = appendJSONBoolValField(buf, "stream", true, &first)
+	}
+	buf = append(buf, '}')
+	return buf, nil
 }
 
 type responsesStreamDecoder struct {
