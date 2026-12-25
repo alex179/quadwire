@@ -147,6 +147,8 @@ func isPhoneLike(s string) bool {
 type promptInjectionGuardrail struct {
 	patterns    []string
 	hasNonASCII bool
+	hasFirst    [256]bool
+	byFirst     [256][]string
 }
 
 // NewPromptInjectionGuardrail blocks incoming requests whose text contains any
@@ -165,43 +167,31 @@ func NewPromptInjectionGuardrail(patterns []string) Guardrail {
 			low = append(low, t)
 		}
 	}
-	return &promptInjectionGuardrail{patterns: low, hasNonASCII: nonASCII}
+	g := &promptInjectionGuardrail{patterns: low, hasNonASCII: nonASCII}
+	if !nonASCII {
+		for _, p := range low {
+			c := p[0]
+			g.hasFirst[c] = true
+			if c >= 'a' && c <= 'z' {
+				g.hasFirst[c-('a'-'A')] = true
+			}
+			g.byFirst[c] = append(g.byFirst[c], p)
+		}
+	}
+	return g
 }
 
-func containsFoldASCII(haystack, needleLower string) bool {
-	m := len(needleLower)
-	if m == 0 {
-		return true
-	}
-	if m > len(haystack) {
-		return false
-	}
-	first := needleLower[0]
-	limit := len(haystack) - m
-	for i := 0; i <= limit; i++ {
+func matchFoldASCIITail(haystack, needleLower string) bool {
+	for i := 0; i < len(needleLower); i++ {
 		c := haystack[i]
 		if c >= 'A' && c <= 'Z' {
 			c += 'a' - 'A'
 		}
-		if c != first {
-			continue
-		}
-		matched := true
-		for j := 1; j < m; j++ {
-			hc := haystack[i+j]
-			if hc >= 'A' && hc <= 'Z' {
-				hc += 'a' - 'A'
-			}
-			if hc != needleLower[j] {
-				matched = false
-				break
-			}
-		}
-		if matched {
-			return true
+		if c != needleLower[i] {
+			return false
 		}
 	}
-	return false
+	return true
 }
 
 func (g *promptInjectionGuardrail) CheckRequest(_ context.Context, req *Request, _ *http.Request) *GuardrailRejection {
@@ -213,12 +203,23 @@ func (g *promptInjectionGuardrail) CheckRequest(_ context.Context, req *Request,
 			return nil
 		}
 		if !g.hasNonASCII {
-			for _, pat := range g.patterns {
-				if containsFoldASCII(txt, pat) {
-					return &GuardrailRejection{
-						StatusCode: http.StatusBadRequest,
-						ErrType:    "policy_violation",
-						Message:    "request blocked by guardrail policy",
+			n := len(txt)
+			for i := 0; i < n; i++ {
+				b := txt[i]
+				if !g.hasFirst[b] {
+					continue
+				}
+				lb := b
+				if lb >= 'A' && lb <= 'Z' {
+					lb += 'a' - 'A'
+				}
+				for _, pat := range g.byFirst[lb] {
+					if i+len(pat) <= n && (len(pat) == 1 || matchFoldASCIITail(txt[i+1:i+len(pat)], pat[1:])) {
+						return &GuardrailRejection{
+							StatusCode: http.StatusBadRequest,
+							ErrType:    "policy_violation",
+							Message:    "request blocked by guardrail policy",
+						}
 					}
 				}
 			}

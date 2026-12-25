@@ -2,10 +2,9 @@ package quadwire
 
 import (
 	"context"
-	"fmt"
 	"io"
 	"net/http"
-	"strings"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -37,9 +36,11 @@ type TraceHook interface {
 }
 
 var defaultHistBounds = []float64{0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60}
+var defaultHistLabels = []string{"0.005", "0.01", "0.025", "0.05", "0.1", "0.25", "0.5", "1", "2.5", "5", "10", "30", "60"}
 
 type atomicHistogram struct {
 	bounds    []float64
+	labels    []string
 	buckets   []atomic.Int64
 	count     atomic.Int64
 	sumMicros atomic.Int64
@@ -48,6 +49,7 @@ type atomicHistogram struct {
 func newAtomicHistogram() *atomicHistogram {
 	return &atomicHistogram{
 		bounds:  defaultHistBounds,
+		labels:  defaultHistLabels,
 		buckets: make([]atomic.Int64, len(defaultHistBounds)+1),
 	}
 }
@@ -72,24 +74,60 @@ func (h *atomicHistogram) observe(d time.Duration) {
 	}
 }
 
-func (h *atomicHistogram) writePrometheus(sb *strings.Builder, name, help string) {
-	sb.WriteString("# HELP ")
-	sb.WriteString(name)
-	sb.WriteByte(' ')
-	sb.WriteString(help)
-	sb.WriteByte('\n')
-	sb.WriteString("# TYPE ")
-	sb.WriteString(name)
-	sb.WriteString(" histogram\n")
+func appendFixed6(b []byte, micros int64) []byte {
+	if micros < 0 {
+		b = append(b, '-')
+		micros = -micros
+	}
+	sec := micros / 1_000_000
+	frac := micros % 1_000_000
+	b = strconv.AppendInt(b, sec, 10)
+	b = append(b, '.')
+	var d [6]byte
+	for i := 5; i >= 0; i-- {
+		d[i] = byte('0' + frac%10)
+		frac /= 10
+	}
+	return append(b, d[:]...)
+}
+
+func appendPromCounterLine(b []byte, line string, v int64) []byte {
+	b = append(b, line...)
+	b = strconv.AppendInt(b, v, 10)
+	return append(b, '\n')
+}
+
+func (h *atomicHistogram) writePrometheus(b []byte, name, help string) []byte {
+	b = append(b, "# HELP "...)
+	b = append(b, name...)
+	b = append(b, ' ')
+	b = append(b, help...)
+	b = append(b, "\n# TYPE "...)
+	b = append(b, name...)
+	b = append(b, " histogram\n"...)
 	var cum int64
-	for i, b := range h.bounds {
+	for i := range h.bounds {
 		cum += h.buckets[i].Load()
-		fmt.Fprintf(sb, "%s_bucket{le=\"%g\"} %d\n", name, b, cum)
+		b = append(b, name...)
+		b = append(b, `_bucket{le="`...)
+		b = append(b, h.labels[i]...)
+		b = append(b, `"} `...)
+		b = strconv.AppendInt(b, cum, 10)
+		b = append(b, '\n')
 	}
 	cum += h.buckets[len(h.bounds)].Load()
-	fmt.Fprintf(sb, "%s_bucket{le=\"+Inf\"} %d\n", name, cum)
-	fmt.Fprintf(sb, "%s_sum %.6f\n", name, float64(h.sumMicros.Load())/1e6)
-	fmt.Fprintf(sb, "%s_count %d\n", name, h.count.Load())
+	b = append(b, name...)
+	b = append(b, `_bucket{le="+Inf"} `...)
+	b = strconv.AppendInt(b, cum, 10)
+	b = append(b, '\n')
+	b = append(b, name...)
+	b = append(b, "_sum "...)
+	b = appendFixed6(b, h.sumMicros.Load())
+	b = append(b, '\n')
+	b = append(b, name...)
+	b = append(b, "_count "...)
+	b = strconv.AppendInt(b, h.count.Load(), 10)
+	return append(b, '\n')
 }
 
 type gatewayHistograms struct {
@@ -168,35 +206,31 @@ func (w *ttftWriter) tpot(completionTokens int) (time.Duration, bool) {
 func (g *Gateway) PrometheusHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		st := g.Stats()
-		var sb strings.Builder
-		sb.WriteString("# TYPE quadwire_requests_total counter\n")
-		fmt.Fprintf(&sb, "quadwire_requests_total %d\n", st.RequestsTotal)
-		sb.WriteString("# TYPE quadwire_passthrough_total counter\n")
-		fmt.Fprintf(&sb, "quadwire_passthrough_total %d\n", st.PassthroughTotal)
-		sb.WriteString("# TYPE quadwire_translate_total counter\n")
-		fmt.Fprintf(&sb, "quadwire_translate_total %d\n", st.TranslateTotal)
-		sb.WriteString("# TYPE quadwire_failovers_total counter\n")
-		fmt.Fprintf(&sb, "quadwire_failovers_total %d\n", st.FailoversTotal)
-		sb.WriteString("# TYPE quadwire_cache_hits_total counter\n")
-		fmt.Fprintf(&sb, "quadwire_cache_hits_total %d\n", st.CacheHitsTotal)
-		sb.WriteString("# TYPE quadwire_errors_total counter\n")
-		fmt.Fprintf(&sb, "quadwire_errors_total{kind=\"4xx\"} %d\n", st.Errors4xx)
-		fmt.Fprintf(&sb, "quadwire_errors_total{kind=\"429\"} %d\n", st.Errors429)
-		fmt.Fprintf(&sb, "quadwire_errors_total{kind=\"5xx\"} %d\n", st.Errors5xx)
-		fmt.Fprintf(&sb, "quadwire_errors_total{kind=\"transport\"} %d\n", st.ErrorsTransport)
-		sb.WriteString("# TYPE quadwire_tokens_total counter\n")
-		fmt.Fprintf(&sb, "quadwire_tokens_total{kind=\"prompt\"} %d\n", st.PromptTokens)
-		fmt.Fprintf(&sb, "quadwire_tokens_total{kind=\"completion\"} %d\n", st.CompletionTokens)
-		fmt.Fprintf(&sb, "quadwire_tokens_total{kind=\"cached_read\"} %d\n", st.CachedReadTokens)
-		fmt.Fprintf(&sb, "quadwire_tokens_total{kind=\"reasoning\"} %d\n", st.ReasoningTokens)
-		sb.WriteString("# TYPE quadwire_cost_usd_total counter\n")
-		fmt.Fprintf(&sb, "quadwire_cost_usd_total %.6f\n", float64(st.TotalCostMicros)/1e6)
+		b := make([]byte, 0, 2048)
+		b = appendPromCounterLine(b, "# TYPE quadwire_requests_total counter\nquadwire_requests_total ", st.RequestsTotal)
+		b = appendPromCounterLine(b, "# TYPE quadwire_passthrough_total counter\nquadwire_passthrough_total ", st.PassthroughTotal)
+		b = appendPromCounterLine(b, "# TYPE quadwire_translate_total counter\nquadwire_translate_total ", st.TranslateTotal)
+		b = appendPromCounterLine(b, "# TYPE quadwire_failovers_total counter\nquadwire_failovers_total ", st.FailoversTotal)
+		b = appendPromCounterLine(b, "# TYPE quadwire_cache_hits_total counter\nquadwire_cache_hits_total ", st.CacheHitsTotal)
+		b = append(b, "# TYPE quadwire_errors_total counter\n"...)
+		b = appendPromCounterLine(b, `quadwire_errors_total{kind="4xx"} `, st.Errors4xx)
+		b = appendPromCounterLine(b, `quadwire_errors_total{kind="429"} `, st.Errors429)
+		b = appendPromCounterLine(b, `quadwire_errors_total{kind="5xx"} `, st.Errors5xx)
+		b = appendPromCounterLine(b, `quadwire_errors_total{kind="transport"} `, st.ErrorsTransport)
+		b = append(b, "# TYPE quadwire_tokens_total counter\n"...)
+		b = appendPromCounterLine(b, `quadwire_tokens_total{kind="prompt"} `, st.PromptTokens)
+		b = appendPromCounterLine(b, `quadwire_tokens_total{kind="completion"} `, st.CompletionTokens)
+		b = appendPromCounterLine(b, `quadwire_tokens_total{kind="cached_read"} `, st.CachedReadTokens)
+		b = appendPromCounterLine(b, `quadwire_tokens_total{kind="reasoning"} `, st.ReasoningTokens)
+		b = append(b, "# TYPE quadwire_cost_usd_total counter\nquadwire_cost_usd_total "...)
+		b = appendFixed6(b, st.TotalCostMicros)
+		b = append(b, '\n')
 		if g.histos != nil {
-			g.histos.e2e.writePrometheus(&sb, "quadwire_e2e_seconds", "End-to-end request latency in seconds.")
-			g.histos.ttft.writePrometheus(&sb, "quadwire_ttft_seconds", "Time to first token in seconds.")
-			g.histos.tpot.writePrometheus(&sb, "quadwire_tpot_seconds", "Time per output token in seconds.")
+			b = g.histos.e2e.writePrometheus(b, "quadwire_e2e_seconds", "End-to-end request latency in seconds.")
+			b = g.histos.ttft.writePrometheus(b, "quadwire_ttft_seconds", "Time to first token in seconds.")
+			b = g.histos.tpot.writePrometheus(b, "quadwire_tpot_seconds", "Time per output token in seconds.")
 		}
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
-		_, _ = io.WriteString(w, sb.String())
+		_, _ = w.Write(b)
 	})
 }

@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -344,6 +345,13 @@ func (g *Gateway) Reload(o Options) {
 	}
 }
 
+var bodyBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 0, 8192)
+		return &b
+	},
+}
+
 func (g *Gateway) buildHandler() http.Handler {
 	return g.handler(func(w http.ResponseWriter, r *http.Request) {
 		if r.Body != nil {
@@ -359,15 +367,22 @@ func (g *Gateway) buildHandler() http.Handler {
 			maxBytes = defaultMaxBodyBytes
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
-		var body []byte
-		var err error
-		if r.ContentLength > 0 && r.ContentLength <= maxBytes {
-			buf := bytes.NewBuffer(make([]byte, 0, r.ContentLength+bytes.MinRead))
-			_, err = io.Copy(buf, r.Body)
-			body = buf.Bytes()
-		} else {
-			body, err = io.ReadAll(r.Body)
+		bp := bodyBufPool.Get().(*[]byte)
+		seed := (*bp)[:0]
+		if r.ContentLength > 0 && r.ContentLength <= maxBytes && cap(seed) < int(r.ContentLength)+bytes.MinRead {
+			seed = make([]byte, 0, int(r.ContentLength)+bytes.MinRead)
 		}
+		buf := bytes.NewBuffer(seed)
+		_, err := io.Copy(buf, r.Body)
+		body := buf.Bytes()
+		*bp = body
+		defer func(p *[]byte) {
+			// Only recycle when context did not cancel so orphaned HTTP write loops cannot race.
+			if r.Context().Err() == nil && cap(*p) <= 1<<20 {
+				*p = (*p)[:0]
+				bodyBufPool.Put(p)
+			}
+		}(bp)
 		if err != nil {
 			proto := ProtoOfPath(r.URL.Path)
 			var maxErr *http.MaxBytesError

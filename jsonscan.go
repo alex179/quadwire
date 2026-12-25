@@ -63,6 +63,73 @@ func jsonScanString(b []byte, i int) (raw []byte, hasEsc bool, next int, ok bool
 	return nil, false, i, false
 }
 
+// jsonScanStringLiteral validates a JSON string token and returns the quoted
+// JSON slice (e.g. `"hello"`) without allocation. nonEmpty is true when len(lit) > 2.
+func jsonScanStringLiteral(val []byte) (lit []byte, nonEmpty bool) {
+	val = jsonNullTrim(val)
+	if len(val) < 2 || val[0] != '"' {
+		return nil, false
+	}
+	_, _, next, ok := jsonScanString(val, 0)
+	if !ok || next != len(val) {
+		return nil, false
+	}
+	return val, len(val) > 2
+}
+
+// jsonDecodeStringInto unescapes a quoted JSON string literal into dst.
+func jsonDecodeStringInto(dst, val []byte) ([]byte, bool) {
+	val = jsonNullTrim(val)
+	if len(val) == 0 {
+		return dst, false
+	}
+	raw, hasEsc, next, ok := jsonScanString(val, 0)
+	if !ok || next != len(val) {
+		return dst, false
+	}
+	if !hasEsc {
+		return append(dst, raw...), true
+	}
+	if bytes.Index(raw, []byte(`\u`)) >= 0 {
+		var s string
+		if json.Unmarshal(val, &s) != nil {
+			return dst, false
+		}
+		return append(dst, s...), true
+	}
+	for i := 0; i < len(raw); i++ {
+		if raw[i] != '\\' {
+			dst = append(dst, raw[i])
+			continue
+		}
+		i++
+		if i >= len(raw) {
+			return dst, false
+		}
+		switch raw[i] {
+		case '"', '\\', '/':
+			dst = append(dst, raw[i])
+		case 'b':
+			dst = append(dst, '\b')
+		case 'f':
+			dst = append(dst, '\f')
+		case 'n':
+			dst = append(dst, '\n')
+		case 'r':
+			dst = append(dst, '\r')
+		case 't':
+			dst = append(dst, '\t')
+		default:
+			var s string
+			if json.Unmarshal(val, &s) != nil {
+				return dst, false
+			}
+			return append(dst, s...), true
+		}
+	}
+	return dst, true
+}
+
 func jsonDecodeString(val []byte) (string, bool) {
 	val = jsonNullTrim(val)
 	if len(val) == 0 {
@@ -75,49 +142,396 @@ func jsonDecodeString(val []byte) (string, bool) {
 	if !hasEsc {
 		return string(raw), true
 	}
-	if bytes.Index(raw, []byte(`\u`)) >= 0 {
-		var s string
-		if json.Unmarshal(val, &s) != nil {
-			return "", false
-		}
-		return s, true
-	}
 	var stack [256]byte
-	out := stack[:0]
-	if len(raw) > len(stack) {
-		out = make([]byte, 0, len(raw))
-	}
-	for i := 0; i < len(raw); i++ {
-		if raw[i] != '\\' {
-			out = append(out, raw[i])
-			continue
-		}
-		i++
-		if i >= len(raw) {
-			return "", false
-		}
-		switch raw[i] {
-		case '"', '\\', '/':
-			out = append(out, raw[i])
-		case 'b':
-			out = append(out, '\b')
-		case 'f':
-			out = append(out, '\f')
-		case 'n':
-			out = append(out, '\n')
-		case 'r':
-			out = append(out, '\r')
-		case 't':
-			out = append(out, '\t')
-		default:
-			var s string
-			if json.Unmarshal(val, &s) != nil {
-				return "", false
-			}
-			return s, true
-		}
+	out, ok := jsonDecodeStringInto(stack[:0], val)
+	if !ok {
+		return "", false
 	}
 	return string(out), true
+}
+
+func jsonParseFloat(val []byte) (float64, bool) {
+	val = jsonNullTrim(val)
+	if len(val) == 0 {
+		return 0, false
+	}
+	f, err := strconv.ParseFloat(string(val), 64)
+	if err != nil {
+		return 0, false
+	}
+	return f, true
+}
+
+func jsonCopyRaw(v []byte) json.RawMessage {
+	t := jsonNullTrim(v)
+	if len(t) == 0 {
+		return nil
+	}
+	cp := make([]byte, len(t))
+	copy(cp, t)
+	return cp
+}
+
+// jsonCur is a zero-closure single-pass JSON pull parser.
+type jsonCur struct {
+	b       []byte
+	i       int
+	kbuf    [64]byte
+	scratch []byte
+	err     bool
+}
+
+func (c *jsonCur) skipWS() { c.i = jsonSkipWS(c.b, c.i) }
+
+func (c *jsonCur) peek() byte {
+	c.skipWS()
+	if c.i >= len(c.b) {
+		return 0
+	}
+	return c.b[c.i]
+}
+
+func (c *jsonCur) consumeNull() bool {
+	c.skipWS()
+	if c.i+4 <= len(c.b) && string(c.b[c.i:c.i+4]) == "null" {
+		c.i += 4
+		return true
+	}
+	return false
+}
+
+func (c *jsonCur) enterObj() (first, empty, ok bool) {
+	if c.err {
+		return false, false, false
+	}
+	c.skipWS()
+	if c.i >= len(c.b) || c.b[c.i] != '{' {
+		c.err = true
+		return false, false, false
+	}
+	c.i = jsonSkipWS(c.b, c.i+1)
+	if c.i < len(c.b) && c.b[c.i] == '}' {
+		c.i++
+		return false, true, true
+	}
+	return true, false, true
+}
+
+func (c *jsonCur) nextKey(first *bool) (key []byte, done, ok bool) {
+	if c.err {
+		return nil, false, false
+	}
+	if *first {
+		*first = false
+	} else {
+		c.skipWS()
+		if c.i >= len(c.b) {
+			c.err = true
+			return nil, false, false
+		}
+		if c.b[c.i] == '}' {
+			c.i++
+			return nil, true, true
+		}
+		if c.b[c.i] != ',' {
+			c.err = true
+			return nil, false, false
+		}
+		c.i = jsonSkipWS(c.b, c.i+1)
+	}
+	rawKey, hasEsc, next, sok := jsonScanString(c.b, c.i)
+	if !sok {
+		c.err = true
+		return nil, false, false
+	}
+	if !hasEsc {
+		key = rawKey
+	} else {
+		dec, dok := jsonDecodeStringInto(c.kbuf[:0], c.b[c.i:next])
+		if !dok {
+			c.err = true
+			return nil, false, false
+		}
+		key = dec
+	}
+	c.i = jsonSkipWS(c.b, next)
+	if c.i >= len(c.b) || c.b[c.i] != ':' {
+		c.err = true
+		return nil, false, false
+	}
+	c.i = jsonSkipWS(c.b, c.i+1)
+	return key, false, true
+}
+
+func (c *jsonCur) key(first *bool) ([]byte, bool) {
+	k, done, ok := c.nextKey(first)
+	if !ok || done {
+		return nil, false
+	}
+	return k, true
+}
+
+func (c *jsonCur) enterArr() (first, empty, ok bool) {
+	if c.err {
+		return false, false, false
+	}
+	c.skipWS()
+	if c.i >= len(c.b) || c.b[c.i] != '[' {
+		c.err = true
+		return false, false, false
+	}
+	c.i = jsonSkipWS(c.b, c.i+1)
+	if c.i < len(c.b) && c.b[c.i] == ']' {
+		c.i++
+		return false, true, true
+	}
+	return true, false, true
+}
+
+func (c *jsonCur) nextElem(first *bool) (done, ok bool) {
+	if c.err {
+		return false, false
+	}
+	if *first {
+		*first = false
+		c.skipWS()
+		if c.i >= len(c.b) {
+			c.err = true
+			return false, false
+		}
+		return false, true
+	}
+	c.skipWS()
+	if c.i >= len(c.b) {
+		c.err = true
+		return false, false
+	}
+	if c.b[c.i] == ']' {
+		c.i++
+		return true, true
+	}
+	if c.b[c.i] != ',' {
+		c.err = true
+		return false, false
+	}
+	c.i = jsonSkipWS(c.b, c.i+1)
+	if c.i >= len(c.b) {
+		c.err = true
+		return false, false
+	}
+	return false, true
+}
+
+func (c *jsonCur) elem(first *bool) bool {
+	done, ok := c.nextElem(first)
+	return ok && !done
+}
+
+func (c *jsonCur) readScalar() ([]byte, bool) {
+	c.skipWS()
+	start := c.i
+	for c.i < len(c.b) && c.b[c.i] != ',' && c.b[c.i] != '}' && c.b[c.i] != ']' && !isJSONSpace(c.b[c.i]) {
+		c.i++
+	}
+	return c.b[start:c.i], c.i > start
+}
+
+func (c *jsonCur) readValueSlice() ([]byte, bool) {
+	vs, ve, ok := jsonScanValue(c.b, c.i)
+	if !ok {
+		return nil, false
+	}
+	c.i = ve
+	return c.b[vs:ve], true
+}
+
+func (c *jsonCur) skipVal() bool {
+	_, ve, ok := jsonScanValue(c.b, c.i)
+	if !ok {
+		return false
+	}
+	c.i = ve
+	return true
+}
+
+func (c *jsonCur) readStr() (string, bool) {
+	if c.consumeNull() {
+		return "", false
+	}
+	c.skipWS()
+	raw, hasEsc, next, ok := jsonScanString(c.b, c.i)
+	if !ok {
+		return "", false
+	}
+	if !hasEsc {
+		c.i = next
+		return string(raw), true
+	}
+	dec, dok := jsonDecodeStringInto(c.scratch[:0], c.b[c.i:next])
+	c.scratch = dec[:0]
+	c.i = next
+	if !dok {
+		return "", false
+	}
+	return string(dec), true
+}
+
+func (c *jsonCur) readOptStr() (string, bool) {
+	if c.consumeNull() {
+		return "", true
+	}
+	if c.peek() == '"' {
+		return c.readStr()
+	}
+	return "", c.skipVal()
+}
+
+func (c *jsonCur) readInt() (int, bool) {
+	if c.consumeNull() {
+		return 0, false
+	}
+	if pk := c.peek(); pk == '"' || pk == '{' || pk == '[' {
+		c.skipVal()
+		return 0, false
+	}
+	v, ok := c.readScalar()
+	if !ok {
+		return 0, false
+	}
+	return jsonParseInt(v)
+}
+
+func (c *jsonCur) readIntPtr() *int {
+	if n, ok := c.readInt(); ok {
+		return &n
+	}
+	return nil
+}
+
+func (c *jsonCur) readFloat() (float64, bool) {
+	if c.consumeNull() {
+		return 0, false
+	}
+	if pk := c.peek(); pk == '"' || pk == '{' || pk == '[' {
+		c.skipVal()
+		return 0, false
+	}
+	v, ok := c.readScalar()
+	if !ok {
+		return 0, false
+	}
+	return jsonParseFloat(v)
+}
+
+func (c *jsonCur) readFloatPtr() *float64 {
+	if f, ok := c.readFloat(); ok {
+		return &f
+	}
+	return nil
+}
+
+func (c *jsonCur) readBool() (bool, bool) {
+	if c.consumeNull() {
+		return false, false
+	}
+	if pk := c.peek(); pk == '"' || pk == '{' || pk == '[' {
+		c.skipVal()
+		return false, false
+	}
+	v, ok := c.readScalar()
+	if !ok {
+		return false, false
+	}
+	return jsonParseBool(v)
+}
+
+func (c *jsonCur) readBoolPtr() *bool {
+	if b, ok := c.readBool(); ok {
+		return &b
+	}
+	return nil
+}
+
+func (c *jsonCur) readStrArr() ([]string, bool) {
+	if c.consumeNull() {
+		return nil, true
+	}
+	first, empty, ok := c.enterArr()
+	if !ok {
+		return nil, false
+	}
+	if empty {
+		return nil, true
+	}
+	var out []string
+	for {
+		done, nok := c.nextElem(&first)
+		if !nok {
+			return nil, false
+		}
+		if done {
+			return out, true
+		}
+		s, sok := c.readStr()
+		if !sok {
+			return nil, false
+		}
+		out = append(out, s)
+	}
+}
+
+func (c *jsonCur) readCopyRaw() (json.RawMessage, bool) {
+	v, ok := c.readValueSlice()
+	if !ok {
+		return nil, false
+	}
+	return jsonCopyRaw(v), true
+}
+
+func (c *jsonCur) eof() bool {
+	if c.err {
+		return false
+	}
+	c.skipWS()
+	return c.i == len(c.b)
+}
+
+func (c *jsonCur) s() string {
+	v, ok := c.readOptStr()
+	if !ok {
+		c.err = true
+	}
+	return v
+}
+
+func (c *jsonCur) raw() json.RawMessage {
+	v, ok := c.readCopyRaw()
+	if !ok {
+		c.err = true
+	}
+	return v
+}
+
+func (c *jsonCur) strArr() []string {
+	v, ok := c.readStrArr()
+	if !ok {
+		c.err = true
+	}
+	return v
+}
+
+func (c *jsonCur) valSlice() []byte {
+	v, ok := c.readValueSlice()
+	if !ok {
+		c.err = true
+	}
+	return v
+}
+
+func (c *jsonCur) skip() {
+	if !c.skipVal() {
+		c.err = true
+	}
 }
 
 func jsonRawString(val []byte) ([]byte, bool) {
@@ -368,6 +782,14 @@ func (j *jb) kvBoolPtr(k string, v *bool) {
 	if v != nil {
 		j.kvBool(k, *v)
 	}
+}
+func (j *jb) kvFloat(k string, v float64) {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		j.err = errors.New("json: unsupported value: NaN or Inf")
+		return
+	}
+	j.key(k)
+	j.b = strconv.AppendFloat(j.b, v, 'g', -1, 64)
 }
 func (j *jb) kvFloatPtr(k string, v *float64) {
 	if v == nil || j.err != nil {

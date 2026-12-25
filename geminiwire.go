@@ -121,190 +121,481 @@ type gResp struct {
 	UsageMetadata *gUsage      `json:"usageMetadata,omitempty"`
 }
 
-// Single-pass parse structs used by parseGemini to avoid intermediate raw allocations.
-type gParsedFRResponse struct {
-	text string
-}
-
-func (r *gParsedFRResponse) UnmarshalJSON(data []byte) error {
-	switch firstNonSpace(data) {
-	case '"':
-		return json.Unmarshal(data, &r.text)
-	case '{':
-		if s, ok := unwrapSingleResultJSON(data); ok {
-			r.text = s
-		} else {
-			r.text = string(data)
-		}
-	default:
-		r.text = string(data)
-	}
-	return nil
-}
-
-type gParseFR struct {
-	ID       string            `json:"id,omitempty"`
-	Name     string            `json:"name"`
-	Response gParsedFRResponse `json:"response,omitempty"`
-}
-
-type gParsePart struct {
-	Text             string       `json:"text,omitempty"`
-	Thought          *bool        `json:"thought,omitempty"`
-	ThoughtSignature string       `json:"thoughtSignature,omitempty"`
-	FunctionCall     *gFC         `json:"functionCall,omitempty"`
-	FunctionResponse *gParseFR    `json:"functionResponse,omitempty"`
-	Data             *gInlineData `json:"inlineData,omitempty"`
-	FileData         *gFileData   `json:"fileData,omitempty"`
-	VideoMetadata    *gVideoMeta  `json:"videoMetadata,omitempty"`
-}
-
-type gParseContent struct {
-	Role  string       `json:"role,omitempty"`
-	Parts []gParsePart `json:"parts,omitempty"`
-}
-
-type gParseReq struct {
-	Contents          []gParseContent `json:"contents"`
-	SystemInstruction *gParseContent  `json:"systemInstruction,omitempty"`
-	Tools             []gTool         `json:"tools,omitempty"`
-	ToolConfig        *gToolConfig    `json:"toolConfig,omitempty"`
-	GenerationConfig  *gGenCfg        `json:"generationConfig,omitempty"`
-	SafetySettings    json.RawMessage `json:"safetySettings,omitempty"`
-	CachedContent     string          `json:"cachedContent,omitempty"`
-}
-
 func parseGemini(body []byte) (*Request, error) {
-	var r gParseReq
-	if err := json.Unmarshal(body, &r); err != nil {
-		return nil, err
+	c := jsonCur{b: body}
+	f, empty, ok := c.enterObj()
+	if !ok {
+		return nil, errInvalidJSON
 	}
-	req := &Request{
-		SafetySettings: r.SafetySettings,
-		CachedContent:  r.CachedContent,
-	}
-	if r.SystemInstruction != nil {
-		for _, p := range r.SystemInstruction.Parts {
-			if p.Text != "" {
-				req.System = append(req.System, Part{Kind: KText, Text: p.Text})
+	req := &Request{}
+	if !empty {
+		for k, more := c.key(&f); more; k, more = c.key(&f) {
+			switch string(k) {
+			case "safetySettings":
+				req.SafetySettings = c.raw()
+			case "cachedContent":
+				req.CachedContent = c.s()
+			case "systemInstruction":
+				parseGeminiSysInstr(&c, req)
+			case "toolConfig":
+				parseGeminiToolConfig(&c, req)
+			case "generationConfig":
+				parseGeminiGenConfig(&c, req)
+			case "tools":
+				parseGeminiTools(&c, req)
+			case "contents":
+				parseGeminiContents(&c, req)
+			default:
+				c.skip()
 			}
 		}
 	}
-	if r.ToolConfig != nil {
-		req.ToolChoice = toolChoiceFromGemini(r.ToolConfig)
-		req.RetrievalConfig = r.ToolConfig.RetrievalConfig
-	}
-	if r.GenerationConfig != nil {
-		g := r.GenerationConfig
-		if g.MaxOutputTokens != nil {
-			req.MaxTokens = *g.MaxOutputTokens
-		}
-		req.Temperature = g.Temperature
-		req.TopP = g.TopP
-		req.TopK = g.TopK
-		req.Seed = g.Seed
-		req.PresencePenalty = g.PresencePenalty
-		req.FrequencyPenalty = g.FrequencyPenalty
-		req.Stop = g.StopSequences
-		req.ResponseMimeType = g.ResponseMimeType
-		req.ResponseSchema = g.ResponseSchema
-		req.ServiceTier = g.ServiceTier
-		req.MediaResolution = g.MediaResolution
-		req.Modalities = g.ResponseModalities
-		req.SpeechConfig = g.SpeechConfig
-		if g.ThinkingConfig != nil {
-			if g.ThinkingConfig.ThinkingBudget != nil {
-				req.ThinkingBudget = *g.ThinkingConfig.ThinkingBudget
-			}
-			req.ThinkingLevel = g.ThinkingConfig.ThinkingLevel
-			if req.Reasoning == "" && g.ThinkingConfig.ThinkingLevel != "" {
-				req.Reasoning = normThinkingLevel(g.ThinkingConfig.ThinkingLevel)
-			}
-			req.IncludeThoughts = g.ThinkingConfig.IncludeThoughts
-		}
-	}
-	for _, t := range r.Tools {
-		for _, d := range t.FunctionDeclarations {
-			req.Tools = append(req.Tools, Tool{Type: "function", Name: d.Name, Description: d.Description, Schema: d.Parameters, Vendor: PGemini})
-		}
-		if len(t.GoogleSearch) > 0 {
-			req.Tools = append(req.Tools, Tool{Type: "web_search", Vendor: PGemini, Raw: mustJSON(map[string]json.RawMessage{"googleSearch": t.GoogleSearch})})
-		}
-		if len(t.GoogleMaps) > 0 {
-			req.Tools = append(req.Tools, Tool{Type: "google_maps", Vendor: PGemini, Raw: mustJSON(map[string]json.RawMessage{"googleMaps": t.GoogleMaps})})
-		}
-		if len(t.CodeExecution) > 0 {
-			req.Tools = append(req.Tools, Tool{Type: "code_interpreter", Vendor: PGemini, Raw: mustJSON(map[string]json.RawMessage{"codeExecution": t.CodeExecution})})
-		}
-		if len(t.URLContext) > 0 {
-			req.Tools = append(req.Tools, Tool{Type: "url_context", Vendor: PGemini, Raw: mustJSON(map[string]json.RawMessage{"urlContext": t.URLContext})})
-		}
-		if len(t.ComputerUse) > 0 {
-			req.Tools = append(req.Tools, Tool{Type: "computer", Vendor: PGemini, Raw: mustJSON(map[string]json.RawMessage{"computerUse": t.ComputerUse})})
-		}
-	}
-	req.Messages = make([]Message, 0, len(r.Contents))
-	for _, c := range r.Contents {
-		role := "user"
-		if c.Role == "model" {
-			role = "assistant"
-		}
-		msg := Message{Role: role, Parts: make([]Part, 0, len(c.Parts))}
-		for _, p := range c.Parts {
-			switch {
-			case p.FunctionCall != nil:
-				args := "{}"
-				if len(p.FunctionCall.Args) > 0 {
-					args = string(p.FunctionCall.Args)
-				}
-				msg.Parts = append(msg.Parts, Part{Kind: KToolCall, Call: ToolCall{ID: p.FunctionCall.ID, Name: p.FunctionCall.Name, Arguments: args}})
-			case p.FunctionResponse != nil:
-				msg.Parts = append(msg.Parts, Part{Kind: KToolResult, Result: ToolResult{ID: p.FunctionResponse.ID, Name: p.FunctionResponse.Name, Content: p.FunctionResponse.Response.text}})
-			case p.Data != nil:
-				if p.Data.MimeType == "" || strings.HasPrefix(strings.ToLower(p.Data.MimeType), "image/") {
-					msg.Parts = append(msg.Parts, Part{
-						Kind:   KImage,
-						Image:  &ImagePart{MimeType: p.Data.MimeType, Data: p.Data.Data},
-						Images: []string{p.Data.MimeType, p.Data.Data},
-					})
-				} else {
-					var fps *int
-					if p.Data.MimeType != "" && strings.HasPrefix(strings.ToLower(p.Data.MimeType), "video/") && p.VideoMetadata != nil {
-						fps = p.VideoMetadata.FPS
-					}
-					msg.Parts = append(msg.Parts, Part{
-						Kind:  KMedia,
-						Media: &MediaPart{MediaType: inferMediaTypeFromMime(p.Data.MimeType), MimeType: p.Data.MimeType, Data: p.Data.Data, FPS: fps},
-					})
-				}
-			case p.FileData != nil:
-				if p.FileData.MimeType == "" || strings.HasPrefix(strings.ToLower(p.FileData.MimeType), "image/") {
-					msg.Parts = append(msg.Parts, Part{
-						Kind:   KImage,
-						Image:  &ImagePart{URL: p.FileData.FileURI, MimeType: p.FileData.MimeType},
-						Images: []string{p.FileData.MimeType, p.FileData.FileURI},
-					})
-				} else {
-					var fps *int
-					if p.VideoMetadata != nil {
-						fps = p.VideoMetadata.FPS
-					}
-					msg.Parts = append(msg.Parts, Part{
-						Kind:  KMedia,
-						Media: &MediaPart{MediaType: inferMediaTypeFromMime(p.FileData.MimeType), MimeType: p.FileData.MimeType, URL: p.FileData.FileURI, FPS: fps},
-					})
-				}
-			case p.Thought != nil && *p.Thought:
-				msg.Parts = append(msg.Parts, Part{Kind: KThinking, Text: p.Text, Thought: true, Signature: p.ThoughtSignature, SignedBy: PGemini})
-			case p.Text != "":
-				msg.Parts = append(msg.Parts, Part{Kind: KText, Text: p.Text})
-			}
-		}
-		if len(msg.Parts) > 0 {
-			req.Messages = append(req.Messages, msg)
-		}
+	if !c.eof() {
+		return nil, errInvalidJSON
 	}
 	return req, nil
+}
+
+func parseGeminiSysInstr(c *jsonCur, req *Request) {
+	if c.consumeNull() {
+		return
+	}
+	f, empty, ok := c.enterObj()
+	if !ok || empty {
+		return
+	}
+	for k, more := c.key(&f); more; k, more = c.key(&f) {
+		if string(k) == "parts" {
+			if c.consumeNull() {
+				continue
+			}
+			pf, pe, pok := c.enterArr()
+			if !pok || pe {
+				continue
+			}
+			for c.elem(&pf) {
+				if c.consumeNull() {
+					continue
+				}
+				ef, ee, eok := c.enterObj()
+				if !eok || ee {
+					continue
+				}
+				for ek, emore := c.key(&ef); emore; ek, emore = c.key(&ef) {
+					if string(ek) == "text" {
+						if txt := c.s(); txt != "" {
+							req.System = append(req.System, Part{Kind: KText, Text: txt})
+						}
+					} else {
+						c.skip()
+					}
+				}
+			}
+		} else {
+			c.skip()
+		}
+	}
+}
+
+func parseGeminiToolConfig(c *jsonCur, req *Request) {
+	if c.consumeNull() {
+		return
+	}
+	f, empty, ok := c.enterObj()
+	if !ok || empty {
+		return
+	}
+	var cfg gToolConfig
+	for k, more := c.key(&f); more; k, more = c.key(&f) {
+		switch string(k) {
+		case "retrievalConfig":
+			req.RetrievalConfig = c.raw()
+		case "functionCallingConfig":
+			if c.consumeNull() {
+				continue
+			}
+			ff, fe, fok := c.enterObj()
+			if !fok || fe {
+				continue
+			}
+			fcc := &gFuncCallingCfg{}
+			for fk, fmore := c.key(&ff); fmore; fk, fmore = c.key(&ff) {
+				switch string(fk) {
+				case "mode":
+					fcc.Mode = c.s()
+				case "allowedFunctionNames":
+					fcc.AllowedFunctionNames = c.strArr()
+				default:
+					c.skip()
+				}
+			}
+			cfg.FunctionCallingConfig = fcc
+		default:
+			c.skip()
+		}
+	}
+	req.ToolChoice = toolChoiceFromGemini(&cfg)
+}
+
+func parseGeminiGenConfig(c *jsonCur, req *Request) {
+	if c.consumeNull() {
+		return
+	}
+	f, empty, ok := c.enterObj()
+	if !ok || empty {
+		return
+	}
+	for k, more := c.key(&f); more; k, more = c.key(&f) {
+		switch string(k) {
+		case "maxOutputTokens":
+			if mt, ok2 := c.readInt(); ok2 {
+				req.MaxTokens = mt
+			}
+		case "temperature":
+			req.Temperature = c.readFloatPtr()
+		case "topP":
+			req.TopP = c.readFloatPtr()
+		case "topK":
+			req.TopK = c.readIntPtr()
+		case "seed":
+			req.Seed = c.readIntPtr()
+		case "presencePenalty":
+			req.PresencePenalty = c.readFloatPtr()
+		case "frequencyPenalty":
+			req.FrequencyPenalty = c.readFloatPtr()
+		case "stopSequences":
+			req.Stop = c.raw()
+		case "responseMimeType":
+			req.ResponseMimeType = c.s()
+		case "responseSchema":
+			req.ResponseSchema = c.raw()
+		case "serviceTier":
+			req.ServiceTier = c.s()
+		case "mediaResolution":
+			req.MediaResolution = c.s()
+		case "responseModalities":
+			req.Modalities = c.strArr()
+		case "speechConfig":
+			req.SpeechConfig = c.raw()
+		case "thinkingConfig":
+			parseGeminiThinkingConfig(c, req)
+		default:
+			c.skip()
+		}
+	}
+}
+
+func parseGeminiThinkingConfig(c *jsonCur, req *Request) {
+	if c.consumeNull() {
+		return
+	}
+	f, empty, ok := c.enterObj()
+	if !ok || empty {
+		return
+	}
+	for k, more := c.key(&f); more; k, more = c.key(&f) {
+		switch string(k) {
+		case "thinkingBudget":
+			req.ThinkingBudget, _ = c.readInt()
+		case "thinkingLevel":
+			req.ThinkingLevel = c.s()
+			if req.Reasoning == "" && req.ThinkingLevel != "" {
+				req.Reasoning = normThinkingLevel(req.ThinkingLevel)
+			}
+		case "includeThoughts":
+			req.IncludeThoughts, _ = c.readBool()
+		default:
+			c.skip()
+		}
+	}
+}
+
+func parseGeminiTools(c *jsonCur, req *Request) {
+	if c.consumeNull() {
+		return
+	}
+	af, ae, aok := c.enterArr()
+	if !aok || ae {
+		return
+	}
+	for c.elem(&af) {
+		if c.consumeNull() {
+			continue
+		}
+		ef, ee, eok := c.enterObj()
+		if !eok || ee {
+			continue
+		}
+		for tk, tmore := c.key(&ef); tmore; tk, tmore = c.key(&ef) {
+			if c.consumeNull() {
+				continue
+			}
+			switch string(tk) {
+			case "functionDeclarations":
+				df, de, dok := c.enterArr()
+				if !dok || de {
+					continue
+				}
+				for c.elem(&df) {
+					if c.consumeNull() {
+						continue
+					}
+					var name, desc string
+					var params json.RawMessage
+					ff, fe, fok := c.enterObj()
+					if fok && !fe {
+						for fk, fmore := c.key(&ff); fmore; fk, fmore = c.key(&ff) {
+							switch string(fk) {
+							case "name":
+								name = c.s()
+							case "description":
+								desc = c.s()
+							case "parameters":
+								params = c.raw()
+							default:
+								c.skip()
+							}
+						}
+					}
+					req.Tools = append(req.Tools, Tool{Type: "function", Name: name, Description: desc, Schema: params, Vendor: PGemini})
+				}
+			case "googleSearch":
+				if tvv := c.valSlice(); len(tvv) > 0 {
+					req.Tools = append(req.Tools, Tool{Type: "web_search", Vendor: PGemini, Raw: append(append([]byte(`{"googleSearch":`), tvv...), '}')})
+				}
+			case "googleMaps":
+				if tvv := c.valSlice(); len(tvv) > 0 {
+					req.Tools = append(req.Tools, Tool{Type: "google_maps", Vendor: PGemini, Raw: append(append([]byte(`{"googleMaps":`), tvv...), '}')})
+				}
+			case "codeExecution":
+				if tvv := c.valSlice(); len(tvv) > 0 {
+					req.Tools = append(req.Tools, Tool{Type: "code_interpreter", Vendor: PGemini, Raw: append(append([]byte(`{"codeExecution":`), tvv...), '}')})
+				}
+			case "urlContext":
+				if tvv := c.valSlice(); len(tvv) > 0 {
+					req.Tools = append(req.Tools, Tool{Type: "url_context", Vendor: PGemini, Raw: append(append([]byte(`{"urlContext":`), tvv...), '}')})
+				}
+			case "computerUse":
+				if tvv := c.valSlice(); len(tvv) > 0 {
+					req.Tools = append(req.Tools, Tool{Type: "computer", Vendor: PGemini, Raw: append(append([]byte(`{"computerUse":`), tvv...), '}')})
+				}
+			default:
+				c.skip()
+			}
+		}
+	}
+}
+
+func parseGeminiContents(c *jsonCur, req *Request) {
+	if c.consumeNull() {
+		return
+	}
+	cf, ce, cok := c.enterArr()
+	if !cok || ce {
+		return
+	}
+	if len(req.Messages) == 0 && len(c.b) > 4096 {
+		req.Messages = make([]Message, 0, len(c.b)/512+8)
+	}
+	for c.elem(&cf) {
+		if c.consumeNull() {
+			continue
+		}
+		mf, me, mok := c.enterObj()
+		if !mok || me {
+			continue
+		}
+		var role string
+		var parts []Part
+		for ck, cmore := c.key(&mf); cmore; ck, cmore = c.key(&mf) {
+			switch string(ck) {
+			case "role":
+				role = c.s()
+			case "parts":
+				if c.consumeNull() {
+					continue
+				}
+				pf, pe, pok := c.enterArr()
+				if !pok || pe {
+					continue
+				}
+				for c.elem(&pf) {
+					if c.consumeNull() {
+						continue
+					}
+					if p, has := parseGeminiPart(c); has {
+						parts = append(parts, p)
+					}
+				}
+			default:
+				c.skip()
+			}
+		}
+		if len(parts) > 0 {
+			msgRole := "user"
+			if role == "model" {
+				msgRole = "assistant"
+			}
+			req.Messages = append(req.Messages, Message{Role: msgRole, Parts: parts})
+		}
+	}
+}
+
+func parseGeminiPart(c *jsonCur) (Part, bool) {
+	f, empty, ok := c.enterObj()
+	if !ok || empty {
+		return Part{}, false
+	}
+	var pText, pSig, fcID, fcName, frID, frName, frText, inMime, inData, fMime, fURI string
+	var pThought, hasFC, hasFR, hasIn, hasFile bool
+	var fcArgs []byte
+	var vidFPS *int
+	for pk, pmore := c.key(&f); pmore; pk, pmore = c.key(&f) {
+		switch string(pk) {
+		case "text":
+			pText = c.s()
+		case "thought":
+			pThought, _ = c.readBool()
+		case "thoughtSignature":
+			pSig = c.s()
+		case "functionCall":
+			if c.consumeNull() {
+				continue
+			}
+			hasFC = true
+			ff, fe, fok := c.enterObj()
+			if fok && !fe {
+				for fk, fmore := c.key(&ff); fmore; fk, fmore = c.key(&ff) {
+					switch string(fk) {
+					case "id":
+						fcID = c.s()
+					case "name":
+						fcName = c.s()
+					case "args":
+						if !c.consumeNull() {
+							fcArgs = c.valSlice()
+						}
+					default:
+						c.skip()
+					}
+				}
+			}
+		case "functionResponse":
+			if c.consumeNull() {
+				continue
+			}
+			hasFR = true
+			ff, fe, fok := c.enterObj()
+			if fok && !fe {
+				for fk, fmore := c.key(&ff); fmore; fk, fmore = c.key(&ff) {
+					switch string(fk) {
+					case "id":
+						frID = c.s()
+					case "name":
+						frName = c.s()
+					case "response":
+						if !c.consumeNull() {
+							if c.peek() == '"' {
+								frText = c.s()
+							} else if fv := c.valSlice(); len(fv) > 0 {
+								if fv[0] == '{' {
+									if s, sok := unwrapSingleResultJSON(fv); sok {
+										frText = s
+									} else {
+										frText = string(fv)
+									}
+								} else {
+									frText = string(fv)
+								}
+							}
+						}
+					default:
+						c.skip()
+					}
+				}
+			}
+		case "inlineData":
+			if c.consumeNull() {
+				continue
+			}
+			hasIn = true
+			ff, fe, fok := c.enterObj()
+			if fok && !fe {
+				for ik, imore := c.key(&ff); imore; ik, imore = c.key(&ff) {
+					switch string(ik) {
+					case "mimeType":
+						inMime = c.s()
+					case "data":
+						inData = c.s()
+					default:
+						c.skip()
+					}
+				}
+			}
+		case "fileData":
+			if c.consumeNull() {
+				continue
+			}
+			hasFile = true
+			ff, fe, fok := c.enterObj()
+			if fok && !fe {
+				for ik, imore := c.key(&ff); imore; ik, imore = c.key(&ff) {
+					switch string(ik) {
+					case "mimeType":
+						fMime = c.s()
+					case "fileUri":
+						fURI = c.s()
+					default:
+						c.skip()
+					}
+				}
+			}
+		case "videoMetadata":
+			if !c.consumeNull() {
+				vf, ve, vok := c.enterObj()
+				if vok && !ve {
+					for vk, vmore := c.key(&vf); vmore; vk, vmore = c.key(&vf) {
+						if string(vk) == "fps" {
+							vidFPS = c.readIntPtr()
+						} else {
+							c.skip()
+						}
+					}
+				}
+			}
+		default:
+			c.skip()
+		}
+	}
+	switch {
+	case hasFC:
+		args := "{}"
+		if len(fcArgs) > 0 {
+			args = string(fcArgs)
+		}
+		return Part{Kind: KToolCall, Call: ToolCall{ID: fcID, Name: fcName, Arguments: args}}, true
+	case hasFR:
+		return Part{Kind: KToolResult, Result: ToolResult{ID: frID, Name: frName, Content: frText}}, true
+	case hasIn:
+		if inMime == "" || strings.HasPrefix(strings.ToLower(inMime), "image/") {
+			return Part{Kind: KImage, Image: &ImagePart{MimeType: inMime, Data: inData}, Images: []string{inMime, inData}}, true
+		}
+		var fps *int
+		if strings.HasPrefix(strings.ToLower(inMime), "video/") {
+			fps = vidFPS
+		}
+		return Part{Kind: KMedia, Media: &MediaPart{MediaType: inferMediaTypeFromMime(inMime), MimeType: inMime, Data: inData, FPS: fps}}, true
+	case hasFile:
+		if fMime == "" || strings.HasPrefix(strings.ToLower(fMime), "image/") {
+			return Part{Kind: KImage, Image: &ImagePart{URL: fURI, MimeType: fMime}, Images: []string{fMime, fURI}}, true
+		}
+		return Part{Kind: KMedia, Media: &MediaPart{MediaType: inferMediaTypeFromMime(fMime), MimeType: fMime, URL: fURI, FPS: vidFPS}}, true
+	case pThought:
+		return Part{Kind: KThinking, Text: pText, Thought: true, Signature: pSig, SignedBy: PGemini}, true
+	case pText != "":
+		return Part{Kind: KText, Text: pText}, true
+	}
+	return Part{}, false
 }
 
 func geminiMsgHasParts(parts []Part) bool {
@@ -648,9 +939,12 @@ func buildGemini(r *Request) ([]byte, error) {
 type geminiStreamDecoder struct {
 	ds          []Delta
 	nextToolIdx int
+	rawMode     bool
 }
 
 func newGeminiStreamDecoder() streamDecoder { return &geminiStreamDecoder{} }
+
+func (d *geminiStreamDecoder) setRawMode(v bool) { d.rawMode = v }
 
 func (d *geminiStreamDecoder) Feed(_ string, data []byte) ([]Delta, error) {
 	var candsVal, usageVal []byte
@@ -659,9 +953,7 @@ func (d *geminiStreamDecoder) Feed(_ string, data []byte) ([]Delta, error) {
 		case "candidates":
 			candsVal = v
 		case "usageMetadata":
-			if !bytes.Equal(jsonTrimWS(v), []byte("null")) {
-				usageVal = v
-			}
+			usageVal = jsonNullTrim(v)
 		}
 		return true
 	})
@@ -686,19 +978,24 @@ func (d *geminiStreamDecoder) Feed(_ string, data []byte) ([]Delta, error) {
 			if len(partsVal) > 0 {
 				_ = jsonForEachElem(partsVal, func(pVal []byte) bool {
 					var txt, sig string
+					var txtRaw []byte
 					var isThought, hasFC bool
 					var fcID, fcName string
 					var fcArgs, execCode, execRes []byte
 					_ = jsonForEachField(pVal, func(pk, pv []byte) bool {
 						switch string(pk) {
 						case "text":
-							txt, _ = jsonDecodeString(pv)
+							if d.rawMode {
+								txtRaw, _ = jsonScanStringLiteral(pv)
+							} else {
+								txt, _ = jsonDecodeString(pv)
+							}
 						case "thought":
 							isThought, _ = jsonParseBool(pv)
 						case "thoughtSignature":
 							sig, _ = jsonDecodeString(pv)
 						case "functionCall":
-							if !bytes.Equal(jsonTrimWS(pv), []byte("null")) {
+							if pv = jsonNullTrim(pv); len(pv) > 0 {
 								hasFC = true
 								_ = jsonForEachField(pv, func(fk, fv []byte) bool {
 									switch string(fk) {
@@ -707,9 +1004,7 @@ func (d *geminiStreamDecoder) Feed(_ string, data []byte) ([]Delta, error) {
 									case "name":
 										fcName, _ = jsonDecodeString(fv)
 									case "args":
-										if t := jsonTrimWS(fv); len(t) > 0 && !bytes.Equal(t, []byte("null")) {
-											fcArgs = t
-										}
+										fcArgs = jsonNullTrim(fv)
 									}
 									return true
 								})
@@ -741,9 +1036,10 @@ func (d *geminiStreamDecoder) Feed(_ string, data []byte) ([]Delta, error) {
 							Text:           txt,
 							SignatureDelta: sig,
 							SignedBy:       PGemini,
+							rawJSON:        txtRaw,
 						})
-					case txt != "":
-						d.ds = append(d.ds, Delta{Kind: KText, Text: txt})
+					case len(txtRaw) > 2 || txt != "":
+						d.ds = append(d.ds, Delta{Kind: KText, Text: txt, rawJSON: txtRaw})
 					}
 					if len(execCode) > 0 {
 						d.ds = append(d.ds, Delta{Kind: KServerBlock, SignedBy: PGemini, ServerType: "executable_code", ServerRaw: append([]byte(nil), execCode...)})
@@ -786,6 +1082,7 @@ type geminiPendingTool struct {
 
 type geminiStreamEncoder struct {
 	buf           bytes.Buffer
+	scratch       []byte
 	pendingTools  []*geminiPendingTool
 	pendingFinish string
 	pendingUsage  *Usage
@@ -871,22 +1168,22 @@ func (e *geminiStreamEncoder) Encode(d Delta) ([]byte, error) {
 		if d.ToolName != "" {
 			pt.name = d.ToolName
 		}
-		if d.ArgsDelta != "" {
-			pt.args.WriteString(d.ArgsDelta)
+		if d.ArgsDelta != "" || len(d.rawJSON) > 2 {
+			appendRawJSONContent(&pt.args, &e.scratch, d.rawJSON, d.ArgsDelta)
 		}
 	case d.Kind == KThinking:
 		sig := ""
 		if d.SignedBy == "" || d.SignedBy == PGemini {
 			sig = d.SignatureDelta
 		}
-		if d.Text == "" && sig == "" {
+		if d.Text == "" && len(d.rawJSON) <= 2 && sig == "" {
 			return nil, nil
 		}
 		if err := e.flushTools(); err != nil {
 			return nil, err
 		}
 		e.buf.WriteString(`data: {"candidates":[{"content":{"role":"model","parts":[{"text":`)
-		writeJSONString(&e.buf, d.Text)
+		writeDeltaJSONString(&e.buf, d.rawJSON, d.Text)
 		e.buf.WriteString(`,"thought":true`)
 		if sig != "" {
 			e.buf.WriteString(`,"thoughtSignature":`)
@@ -898,7 +1195,7 @@ func (e *geminiStreamEncoder) Encode(d Delta) ([]byte, error) {
 			return nil, err
 		}
 		e.buf.WriteString(`data: {"candidates":[{"content":{"role":"model","parts":[{"text":`)
-		writeJSONString(&e.buf, d.Text)
+		writeDeltaJSONString(&e.buf, d.rawJSON, d.Text)
 		e.buf.WriteString("}]}}]}\n\n")
 	}
 	return e.buf.Bytes(), nil

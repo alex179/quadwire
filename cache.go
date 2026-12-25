@@ -123,10 +123,11 @@ func (c *MemoryCache) Set(_ context.Context, key string, entry *CachedResponse, 
 
 func exactCacheKey(clientProto, model string, body []byte) string {
 	h := sha256.New()
+	var sep [1]byte
 	_, _ = io.WriteString(h, clientProto)
-	_, _ = h.Write([]byte{0})
+	_, _ = h.Write(sep[:])
 	_, _ = io.WriteString(h, model)
-	_, _ = h.Write([]byte{0})
+	_, _ = h.Write(sep[:])
 	_, _ = h.Write(body)
 	var sum [sha256.Size]byte
 	var hexBuf [sha256.Size * 2]byte
@@ -134,14 +135,77 @@ func exactCacheKey(clientProto, model string, body []byte) string {
 	return string(hexBuf[:])
 }
 
-func isDeterministicCacheable(req *Request) bool {
-	if req == nil || req.Stream {
+// isDeterministicCacheableRaw checks cache eligibility directly from request JSON
+// without performing a full IR Parse (used on exact cache hit fast paths).
+func isDeterministicCacheableRaw(body []byte) bool {
+	c := jsonCur{b: body}
+	first, empty, ok := c.enterObj()
+	if !ok || empty {
 		return false
 	}
-	if req.CacheKey != "" {
-		return true
+	var cacheKey, zeroTemp bool
+	for {
+		k, done, kok := c.nextKey(&first)
+		if !kok {
+			return false
+		}
+		if done {
+			break
+		}
+		switch string(k) {
+		case "stream":
+			if b, ok2 := c.readBool(); ok2 && b {
+				return false
+			}
+		case "prompt_cache_key":
+			s, sok := c.readOptStr()
+			if !sok {
+				return false
+			}
+			if s != "" {
+				cacheKey = true
+			}
+		case "temperature":
+			if f, ok2 := c.readFloat(); ok2 && f == 0 {
+				zeroTemp = true
+			}
+		case "generationConfig":
+			if !c.consumeNull() && c.peek() == '{' {
+				gf, ge, gok := c.enterObj()
+				if !gok {
+					return false
+				}
+				if !ge {
+					for {
+						gk, gd, gkok := c.nextKey(&gf)
+						if !gkok {
+							return false
+						}
+						if gd {
+							break
+						}
+						if string(gk) == "temperature" {
+							if f, ok2 := c.readFloat(); ok2 && f == 0 {
+								zeroTemp = true
+							}
+						} else if !c.skipVal() {
+							return false
+						}
+					}
+				}
+			} else if !c.skipVal() {
+				return false
+			}
+		default:
+			if !c.skipVal() {
+				return false
+			}
+		}
 	}
-	return req.Temperature != nil && *req.Temperature == 0
+	if !c.eof() {
+		return false
+	}
+	return cacheKey || zeroTemp
 }
 
 func extractPromptText(req *Request) string {

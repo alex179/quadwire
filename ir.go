@@ -217,6 +217,7 @@ type Delta struct {
 	Finish         string
 	Usage          *Usage
 	Done           bool
+	rawJSON        []byte // quoted JSON string slice fast path in TranslateStream
 }
 
 // Usage is the union of the four protocols' usage fields with the

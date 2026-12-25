@@ -14,7 +14,10 @@ import (
 
 // The dispatch table: one signature per stage, four protocols behind it.
 
-var errProto = errors.New("quadwire: unknown protocol")
+var (
+	errProto       = errors.New("quadwire: unknown protocol")
+	errInvalidJSON = errors.New("quadwire: invalid JSON request")
+)
 
 var sseReaderPool = sync.Pool{
 	New: func() any {
@@ -70,9 +73,47 @@ type streamDecoder interface {
 	Flush() []Delta
 }
 
+type rawModeDecoder interface {
+	setRawMode(bool)
+}
+
 type streamEncoder interface {
 	Encode(d Delta) ([]byte, error)
 	Flush() ([]byte, error)
+}
+
+func writeDeltaJSONString(buf *bytes.Buffer, rawJSON []byte, s string) {
+	if len(rawJSON) >= 2 {
+		buf.Write(rawJSON)
+		return
+	}
+	writeJSONString(buf, s)
+}
+
+func appendDeltaJSONString(dst, rawJSON []byte, s string) []byte {
+	if len(rawJSON) >= 2 {
+		return append(dst, rawJSON...)
+	}
+	return appendJSONString(dst, s)
+}
+
+func appendRawJSONContent(sb *strings.Builder, scratch *[]byte, rawJSON []byte, fallback string) {
+	if len(rawJSON) < 2 {
+		sb.WriteString(fallback)
+		return
+	}
+	inner := rawJSON[1 : len(rawJSON)-1]
+	if bytes.IndexByte(inner, '\\') < 0 {
+		sb.Write(inner)
+		return
+	}
+	dec, ok := jsonDecodeStringInto((*scratch)[:0], rawJSON)
+	*scratch = dec[:0]
+	if ok {
+		sb.Write(dec)
+		return
+	}
+	sb.WriteString(fallback)
 }
 
 func newStreamDecoder(proto string) (streamDecoder, error) {
@@ -193,6 +234,9 @@ func TranslateStream(srcProto, dstProto string, src io.Reader, dst io.Writer) (*
 	if err != nil {
 		return nil, err
 	}
+	if rm, ok := dec.(rawModeDecoder); ok {
+		rm.setRawMode(true)
+	}
 	enc, err := newStreamEncoder(dstProto)
 	if err != nil {
 		return nil, err
@@ -261,129 +305,11 @@ func TranslateStream(srcProto, dstProto string, src io.Reader, dst io.Writer) (*
 func DecodeWhole(proto string, body []byte) (*Resp, error) {
 	switch proto {
 	case PChat:
-		var c cwChunk
-		if err := json.Unmarshal(body, &c); err != nil {
-			return nil, err
-		}
-		resp := &Resp{}
-		if c.Usage != nil {
-			resp.Usage = parseChatUsage(c.Usage)
-		}
-		if len(c.Choices) == 0 {
-			return resp, nil
-		}
-		ch := c.Choices[0]
-		resp.Finish, resp.Logprobs = normFinish(ch.FinishReason), ch.Logprobs
-		if ch.Message != nil {
-			resp.Text = cwContentText(ch.Message.Content)
-			resp.Refusal, resp.Annotations, resp.Audio = ch.Message.Refusal, ch.Message.Annotations, ch.Message.Audio
-			resp.Thinking = ch.Message.ReasoningContent
-			if resp.Thinking == "" {
-				resp.Thinking = ch.Message.Reasoning
-			}
-			if resp.Thinking == "" && len(ch.Message.ReasoningDetails) > 0 {
-				var sb strings.Builder
-				for _, rd := range ch.Message.ReasoningDetails {
-					sb.WriteString(rd.Text)
-				}
-				resp.Thinking = sb.String()
-			}
-			for _, tc := range ch.Message.ToolCalls {
-				if tc.Function != nil {
-					resp.Calls = append(resp.Calls, ToolCall{ID: tc.ID, Name: tc.Function.Name, Arguments: tc.Function.Arguments})
-				}
-			}
-		}
-		if len(c.Choices) > 1 {
-			resp.Choices = make([]RespChoice, 0, len(c.Choices))
-			for _, choice := range c.Choices {
-				rc := RespChoice{Index: choice.Index, Finish: normFinish(choice.FinishReason)}
-				if choice.Message != nil {
-					rc.Text, rc.Refusal, rc.Thinking = cwContentText(choice.Message.Content), choice.Message.Refusal, choice.Message.ReasoningContent
-					for _, tc := range choice.Message.ToolCalls {
-						if tc.Function != nil {
-							rc.Calls = append(rc.Calls, ToolCall{ID: tc.ID, Name: tc.Function.Name, Arguments: tc.Function.Arguments})
-						}
-					}
-				}
-				resp.Choices = append(resp.Choices, rc)
-			}
-		}
-		return resp, nil
+		return decodeChatWhole(body)
 	case PAnthropic:
-		var a struct {
-			Content    []json.RawMessage `json:"content"`
-			Usage      aUsage            `json:"usage"`
-			StopReason string            `json:"stop_reason"`
-		}
-		if err := json.Unmarshal(body, &a); err != nil {
-			return nil, err
-		}
-		resp := &Resp{Finish: normFinish(a.StopReason), Usage: parseAnthropicUsage(&a.Usage)}
-		var textBuf, thinkBuf strings.Builder
-		for _, rawB := range a.Content {
-			var b aBlock
-			if json.Unmarshal(rawB, &b) != nil {
-				continue
-			}
-			switch b.Type {
-			case "text":
-				textBuf.WriteString(b.Text)
-				if cit := jsonNullTrim(b.Citations); len(cit) > 0 {
-					resp.ServerBlocks = append(resp.ServerBlocks, Part{Kind: KServerBlock, Sealed: true, SealedBy: PAnthropic, ServerType: "citations", ServerRaw: cit})
-				}
-			case "thinking":
-				thinkBuf.WriteString(b.Thinking)
-			case "tool_use":
-				resp.Calls = append(resp.Calls, ToolCall{ID: b.ID, Name: b.Name, Arguments: string(b.Input)})
-			case "server_tool_use", "web_search_tool_result":
-				resp.ServerBlocks = append(resp.ServerBlocks, Part{Kind: KServerBlock, Sealed: true, SealedBy: PAnthropic, ServerType: b.Type, ServerRaw: rawB, Text: b.Text})
-			}
-		}
-		resp.Text, resp.Thinking = textBuf.String(), thinkBuf.String()
-		return resp, nil
+		return decodeAnthropicWhole(body)
 	case PGemini:
-		var g gResp
-		if err := json.Unmarshal(body, &g); err != nil {
-			return nil, err
-		}
-		resp := &Resp{}
-		var textBuf, thinkBuf strings.Builder
-		for _, cand := range g.Candidates {
-			if cand.FinishReason != "" {
-				resp.Finish = normFinish(cand.FinishReason)
-			}
-			if len(cand.GroundingMetadata) > 0 {
-				resp.ServerBlocks = append(resp.ServerBlocks, Part{Kind: KServerBlock, Sealed: true, SealedBy: PGemini, ServerType: "grounding", ServerRaw: cand.GroundingMetadata})
-			}
-			for _, p := range cand.Content.Parts {
-				switch {
-				case p.FunctionCall != nil:
-					args := "{}"
-					if len(p.FunctionCall.Args) > 0 {
-						args = string(p.FunctionCall.Args)
-					}
-					resp.Calls = append(resp.Calls, ToolCall{ID: p.FunctionCall.ID, Name: p.FunctionCall.Name, Arguments: args})
-				case p.Thought != nil && *p.Thought:
-					thinkBuf.WriteString(p.Text)
-				case p.Text != "":
-					textBuf.WriteString(p.Text)
-				}
-				for _, sb := range []struct {
-					t string
-					r json.RawMessage
-				}{{"executable_code", p.ExecutableCode}, {"code_execution_result", p.CodeExecutionResult}} {
-					if len(sb.r) > 0 {
-						resp.ServerBlocks = append(resp.ServerBlocks, Part{Kind: KServerBlock, Sealed: true, SealedBy: PGemini, ServerType: sb.t, ServerRaw: sb.r})
-					}
-				}
-			}
-		}
-		resp.Text, resp.Thinking = textBuf.String(), thinkBuf.String()
-		if g.UsageMetadata != nil {
-			resp.Usage = Usage{Prompt: g.UsageMetadata.PromptTokenCount, Completion: g.UsageMetadata.CandidatesTokenCount, Reasoning: g.UsageMetadata.ThoughtsTokenCount, CachedRead: g.UsageMetadata.CachedContentTokenCount, Protocol: PGemini, Counted: true}
-		}
-		return resp, nil
+		return decodeGeminiWhole(body)
 	case PResponses:
 		return decodeResponsesWhole(body)
 	case PBedrock:
@@ -392,106 +318,814 @@ func DecodeWhole(proto string, body []byte) (*Resp, error) {
 	return nil, errProto
 }
 
+func readChatMsgContentText(c *jsonCur) string {
+	if c.consumeNull() {
+		return ""
+	}
+	switch c.peek() {
+	case '"':
+		return c.s()
+	case '[':
+		pf, pe, pok := c.enterArr()
+		if !pok || pe {
+			return ""
+		}
+		var sb strings.Builder
+		for c.elem(&pf) {
+			if c.consumeNull() {
+				continue
+			}
+			ef, ee, eok := c.enterObj()
+			if !eok || ee {
+				continue
+			}
+			var ptype, ptext string
+			for pk, pmore := c.key(&ef); pmore; pk, pmore = c.key(&ef) {
+				switch string(pk) {
+				case "type":
+					ptype = c.s()
+				case "text":
+					ptext = c.s()
+				default:
+					c.skip()
+				}
+			}
+			switch ptype {
+			case "text", "input_text", "output_text":
+				sb.WriteString(ptext)
+			}
+		}
+		return sb.String()
+	}
+	c.skip()
+	return ""
+}
+
+func parseChatUsageCur(c *jsonCur) Usage {
+	out := Usage{Protocol: PChat, Counted: true}
+	if c.consumeNull() {
+		return Usage{}
+	}
+	uf, ue, uok := c.enterObj()
+	if !uok || ue {
+		return out
+	}
+	var cacheHit, cachedTok, promptDetailsCached int
+	var hasPromptDetails bool
+	for k, more := c.key(&uf); more; k, more = c.key(&uf) {
+		switch string(k) {
+		case "prompt_tokens":
+			if n, ok := c.readInt(); ok {
+				out.Prompt = n
+			}
+		case "completion_tokens":
+			if n, ok := c.readInt(); ok {
+				out.Completion = n
+			}
+		case "prompt_cache_hit_tokens":
+			if n, ok := c.readInt(); ok {
+				cacheHit = n
+			}
+		case "cached_tokens":
+			if n, ok := c.readInt(); ok {
+				cachedTok = n
+			}
+		case "prompt_tokens_details":
+			if !c.consumeNull() {
+				hasPromptDetails = true
+				df, de, dok := c.enterObj()
+				if dok && !de {
+					for dk, dmore := c.key(&df); dmore; dk, dmore = c.key(&df) {
+						if string(dk) == "cached_tokens" {
+							if n, ok := c.readInt(); ok {
+								promptDetailsCached = n
+							}
+						} else {
+							c.skip()
+						}
+					}
+				}
+			}
+		case "completion_tokens_details":
+			if !c.consumeNull() {
+				df, de, dok := c.enterObj()
+				if dok && !de {
+					for dk, dmore := c.key(&df); dmore; dk, dmore = c.key(&df) {
+						if string(dk) == "reasoning_tokens" {
+							if n, ok := c.readInt(); ok {
+								out.Reasoning = n
+							}
+						} else {
+							c.skip()
+						}
+					}
+				}
+			}
+		default:
+			c.skip()
+		}
+	}
+	if hasPromptDetails {
+		out.CachedRead = promptDetailsCached
+	} else if cacheHit > 0 {
+		out.CachedRead = cacheHit
+	} else if cachedTok > 0 {
+		out.CachedRead = cachedTok
+	}
+	return out
+}
+
+func decodeChatWhole(body []byte) (*Resp, error) {
+	c := jsonCur{b: body}
+	f, empty, ok := c.enterObj()
+	if !ok {
+		return nil, errInvalidJSON
+	}
+	resp := &Resp{}
+	type chatWholeChoice struct {
+		index        int
+		finishReason string
+		logprobs     json.RawMessage
+		hasMsg       bool
+		text         string
+		refusal      string
+		annotations  json.RawMessage
+		audio        *RespAudio
+		rContent     string
+		rPlain       string
+		rDetails     string
+		calls        []ToolCall
+	}
+	var choices []chatWholeChoice
+	if !empty {
+		for k, more := c.key(&f); more; k, more = c.key(&f) {
+			switch string(k) {
+			case "usage":
+				if !c.consumeNull() {
+					resp.Usage = parseChatUsageCur(&c)
+				}
+			case "choices":
+				if !c.consumeNull() {
+					cf, ce, cok := c.enterArr()
+					if cok && !ce {
+						for c.elem(&cf) {
+							if c.consumeNull() {
+								choices = append(choices, chatWholeChoice{})
+								continue
+							}
+							ef, ee, eok := c.enterObj()
+							if !eok {
+								break
+							}
+							var ch chatWholeChoice
+							if !ee {
+								for ck, cmore := c.key(&ef); cmore; ck, cmore = c.key(&ef) {
+									switch string(ck) {
+									case "index":
+										ch.index, _ = c.readInt()
+									case "finish_reason":
+										ch.finishReason = c.s()
+									case "logprobs":
+										ch.logprobs = c.raw()
+									case "message":
+										if !c.consumeNull() {
+											ch.hasMsg = true
+											mf, me, mok := c.enterObj()
+											if mok && !me {
+												for mk, mmore := c.key(&mf); mmore; mk, mmore = c.key(&mf) {
+													switch string(mk) {
+													case "content":
+														ch.text = readChatMsgContentText(&c)
+													case "refusal":
+														ch.refusal = c.s()
+													case "annotations":
+														ch.annotations = c.raw()
+													case "audio":
+														if !c.consumeNull() {
+															if av := c.valSlice(); len(av) > 0 {
+																var ra RespAudio
+																if json.Unmarshal(av, &ra) == nil {
+																	ch.audio = &ra
+																}
+															}
+														}
+													case "reasoning_content":
+														ch.rContent = c.s()
+													case "reasoning":
+														ch.rPlain = c.s()
+													case "reasoning_details":
+														if !c.consumeNull() {
+															rf, re, rok := c.enterArr()
+															if rok && !re {
+																var sb strings.Builder
+																for c.elem(&rf) {
+																	if c.consumeNull() {
+																		continue
+																	}
+																	df, de, dok := c.enterObj()
+																	if dok && !de {
+																		for dk, dmore := c.key(&df); dmore; dk, dmore = c.key(&df) {
+																			if string(dk) == "text" {
+																				sb.WriteString(c.s())
+																			} else {
+																				c.skip()
+																			}
+																		}
+																	}
+																}
+																ch.rDetails = sb.String()
+															}
+														}
+													case "tool_calls":
+														if !c.consumeNull() {
+															tf, te, tok := c.enterArr()
+															if tok && !te {
+																for c.elem(&tf) {
+																	if c.consumeNull() {
+																		continue
+																	}
+																	tcf, tce, tcok := c.enterObj()
+																	if !tcok || tce {
+																		continue
+																	}
+																	var id, fnName, fnArgs string
+																	hasFn := false
+																	for tk, tmore := c.key(&tcf); tmore; tk, tmore = c.key(&tcf) {
+																		switch string(tk) {
+																		case "id":
+																			id = c.s()
+																		case "function":
+																			if !c.consumeNull() {
+																				hasFn = true
+																				ff, fe, fok := c.enterObj()
+																				if fok && !fe {
+																					for fk, fmore := c.key(&ff); fmore; fk, fmore = c.key(&ff) {
+																						switch string(fk) {
+																						case "name":
+																							fnName = c.s()
+																						case "arguments":
+																							fnArgs = c.s()
+																						default:
+																							c.skip()
+																						}
+																					}
+																				}
+																			}
+																		default:
+																			c.skip()
+																		}
+																	}
+																	if hasFn {
+																		ch.calls = append(ch.calls, ToolCall{ID: id, Name: fnName, Arguments: fnArgs})
+																	}
+																}
+															}
+														}
+													default:
+														c.skip()
+													}
+												}
+											}
+										}
+									default:
+										c.skip()
+									}
+								}
+							}
+							choices = append(choices, ch)
+						}
+					}
+				}
+			default:
+				c.skip()
+			}
+		}
+	}
+	if !c.eof() {
+		return nil, errInvalidJSON
+	}
+	if len(choices) == 0 {
+		return resp, nil
+	}
+	ch := choices[0]
+	resp.Finish, resp.Logprobs = normFinish(ch.finishReason), ch.logprobs
+	if ch.hasMsg {
+		resp.Text = ch.text
+		resp.Refusal, resp.Annotations, resp.Audio = ch.refusal, ch.annotations, ch.audio
+		resp.Thinking = ch.rContent
+		if resp.Thinking == "" {
+			resp.Thinking = ch.rPlain
+		}
+		if resp.Thinking == "" {
+			resp.Thinking = ch.rDetails
+		}
+		resp.Calls = ch.calls
+	}
+	if len(choices) > 1 {
+		resp.Choices = make([]RespChoice, 0, len(choices))
+		for _, choice := range choices {
+			rc := RespChoice{Index: choice.index, Finish: normFinish(choice.finishReason)}
+			if choice.hasMsg {
+				rc.Text, rc.Refusal, rc.Thinking, rc.Calls = choice.text, choice.refusal, choice.rContent, choice.calls
+			}
+			resp.Choices = append(resp.Choices, rc)
+		}
+	}
+	return resp, nil
+}
+
+func decodeAnthropicWhole(body []byte) (*Resp, error) {
+	c := jsonCur{b: body}
+	f, empty, ok := c.enterObj()
+	if !ok {
+		return nil, errInvalidJSON
+	}
+	resp := &Resp{}
+	var textBuf, thinkBuf strings.Builder
+	usage := Usage{Protocol: PAnthropic, Counted: true}
+	if !empty {
+		for k, more := c.key(&f); more; k, more = c.key(&f) {
+			switch string(k) {
+			case "stop_reason":
+				resp.Finish = normFinish(c.s())
+			case "usage":
+				if !c.consumeNull() {
+					uf, ue, uok := c.enterObj()
+					if uok && !ue {
+						for uk, umore := c.key(&uf); umore; uk, umore = c.key(&uf) {
+							switch string(uk) {
+							case "input_tokens":
+								if n, ok2 := c.readInt(); ok2 {
+									usage.Prompt = n
+								}
+							case "output_tokens":
+								if n, ok2 := c.readInt(); ok2 {
+									usage.Completion = n
+								}
+							case "cache_read_input_tokens":
+								if n, ok2 := c.readInt(); ok2 {
+									usage.CachedRead = n
+								}
+							case "cache_creation_input_tokens":
+								if n, ok2 := c.readInt(); ok2 {
+									usage.CachedWrite = n
+								}
+							default:
+								c.skip()
+							}
+						}
+					}
+				}
+			case "content":
+				if !c.consumeNull() {
+					cf, ce, cok := c.enterArr()
+					if cok && !ce {
+						for c.elem(&cf) {
+							if c.consumeNull() {
+								continue
+							}
+							c.skipWS()
+							bvStart := c.i
+							bf, be, bok := c.enterObj()
+							if !bok || be {
+								continue
+							}
+							var btype, btext, bthinking, bid, bname string
+							var binput, bcit []byte
+							for bk, bmore := c.key(&bf); bmore; bk, bmore = c.key(&bf) {
+								switch string(bk) {
+								case "type":
+									btype = c.s()
+								case "text":
+									btext = c.s()
+								case "thinking":
+									bthinking = c.s()
+								case "id":
+									bid = c.s()
+								case "name":
+									bname = c.s()
+								case "input":
+									if !c.consumeNull() {
+										binput = c.valSlice()
+									}
+								case "citations":
+									bcit = c.raw()
+								default:
+									c.skip()
+								}
+							}
+							if c.err {
+								break
+							}
+							switch btype {
+							case "text":
+								textBuf.WriteString(btext)
+								if len(bcit) > 0 {
+									resp.ServerBlocks = append(resp.ServerBlocks, Part{Kind: KServerBlock, Sealed: true, SealedBy: PAnthropic, ServerType: "citations", ServerRaw: bcit})
+								}
+							case "thinking":
+								thinkBuf.WriteString(bthinking)
+							case "tool_use":
+								resp.Calls = append(resp.Calls, ToolCall{ID: bid, Name: bname, Arguments: string(binput)})
+							case "server_tool_use", "web_search_tool_result":
+								raw := append([]byte(nil), c.b[bvStart:c.i]...)
+								resp.ServerBlocks = append(resp.ServerBlocks, Part{Kind: KServerBlock, Sealed: true, SealedBy: PAnthropic, ServerType: btype, ServerRaw: raw, Text: btext})
+							}
+						}
+					}
+				}
+			default:
+				c.skip()
+			}
+		}
+	}
+	if !c.eof() {
+		return nil, errInvalidJSON
+	}
+	resp.Usage = usage
+	resp.Text, resp.Thinking = textBuf.String(), thinkBuf.String()
+	return resp, nil
+}
+
+func decodeGeminiWhole(body []byte) (*Resp, error) {
+	c := jsonCur{b: body}
+	f, empty, ok := c.enterObj()
+	if !ok {
+		return nil, errInvalidJSON
+	}
+	resp := &Resp{}
+	var textBuf, thinkBuf strings.Builder
+	if !empty {
+		for k, more := c.key(&f); more; k, more = c.key(&f) {
+			switch string(k) {
+			case "usageMetadata":
+				if !c.consumeNull() {
+					uf, ue, uok := c.enterObj()
+					u := Usage{Protocol: PGemini, Counted: true}
+					if uok && !ue {
+						for uk, umore := c.key(&uf); umore; uk, umore = c.key(&uf) {
+							switch string(uk) {
+							case "promptTokenCount":
+								if n, ok2 := c.readInt(); ok2 {
+									u.Prompt = n
+								}
+							case "candidatesTokenCount":
+								if n, ok2 := c.readInt(); ok2 {
+									u.Completion = n
+								}
+							case "thoughtsTokenCount":
+								if n, ok2 := c.readInt(); ok2 {
+									u.Reasoning = n
+								}
+							case "cachedContentTokenCount":
+								if n, ok2 := c.readInt(); ok2 {
+									u.CachedRead = n
+								}
+							default:
+								c.skip()
+							}
+						}
+					}
+					resp.Usage = u
+				}
+			case "candidates":
+				if !c.consumeNull() {
+					cf, ce, cok := c.enterArr()
+					if cok && !ce {
+						for c.elem(&cf) {
+							if c.consumeNull() {
+								continue
+							}
+							ef, ee, eok := c.enterObj()
+							if !eok || ee {
+								continue
+							}
+							for ck, cmore := c.key(&ef); cmore; ck, cmore = c.key(&ef) {
+								switch string(ck) {
+								case "finishReason":
+									if fr := c.s(); fr != "" {
+										resp.Finish = normFinish(fr)
+									}
+								case "groundingMetadata":
+									if gm := c.raw(); len(gm) > 0 {
+										resp.ServerBlocks = append(resp.ServerBlocks, Part{Kind: KServerBlock, Sealed: true, SealedBy: PGemini, ServerType: "grounding", ServerRaw: gm})
+									}
+								case "content":
+									if !c.consumeNull() {
+										mf, me, mok := c.enterObj()
+										if mok && !me {
+											for mk, mmore := c.key(&mf); mmore; mk, mmore = c.key(&mf) {
+												if string(mk) == "parts" {
+													if c.consumeNull() {
+														continue
+													}
+													pf, pe, pok := c.enterArr()
+													if pok && !pe {
+														for c.elem(&pf) {
+															if c.consumeNull() {
+																continue
+															}
+															ptf, pte, ptok := c.enterObj()
+															if !ptok || pte {
+																continue
+															}
+															var pText, fcID, fcName string
+															var pThought, hasFC bool
+															var fcArgs, execCode, codeRes []byte
+															for pk, pmore := c.key(&ptf); pmore; pk, pmore = c.key(&ptf) {
+																switch string(pk) {
+																case "text":
+																	pText = c.s()
+																case "thought":
+																	pThought, _ = c.readBool()
+																case "functionCall":
+																	if !c.consumeNull() {
+																		hasFC = true
+																		fcf, fce, fcok := c.enterObj()
+																		if fcok && !fce {
+																			for fk, fmore := c.key(&fcf); fmore; fk, fmore = c.key(&fcf) {
+																				switch string(fk) {
+																				case "id":
+																					fcID = c.s()
+																				case "name":
+																					fcName = c.s()
+																				case "args":
+																					if !c.consumeNull() {
+																						fcArgs = c.valSlice()
+																					}
+																				default:
+																					c.skip()
+																				}
+																			}
+																		}
+																	}
+																case "executableCode":
+																	execCode = c.raw()
+																case "codeExecutionResult":
+																	codeRes = c.raw()
+																default:
+																	c.skip()
+																}
+															}
+															if c.err {
+																break
+															}
+															switch {
+															case hasFC:
+																args := "{}"
+																if len(fcArgs) > 0 {
+																	args = string(fcArgs)
+																}
+																resp.Calls = append(resp.Calls, ToolCall{ID: fcID, Name: fcName, Arguments: args})
+															case pThought:
+																thinkBuf.WriteString(pText)
+															case pText != "":
+																textBuf.WriteString(pText)
+															}
+															if len(execCode) > 0 {
+																resp.ServerBlocks = append(resp.ServerBlocks, Part{Kind: KServerBlock, Sealed: true, SealedBy: PGemini, ServerType: "executable_code", ServerRaw: execCode})
+															}
+															if len(codeRes) > 0 {
+																resp.ServerBlocks = append(resp.ServerBlocks, Part{Kind: KServerBlock, Sealed: true, SealedBy: PGemini, ServerType: "code_execution_result", ServerRaw: codeRes})
+															}
+														}
+													}
+												} else {
+													c.skip()
+												}
+											}
+										}
+									}
+								default:
+									c.skip()
+								}
+							}
+						}
+					}
+				}
+			default:
+				c.skip()
+			}
+		}
+	}
+	if !c.eof() {
+		return nil, errInvalidJSON
+	}
+	resp.Text, resp.Thinking = textBuf.String(), thinkBuf.String()
+	return resp, nil
+}
+
 // EncodeWhole writes a Resp onto a wire protocol.
 func EncodeWhole(proto string, resp *Resp) ([]byte, error) {
 	switch proto {
 	case PChat:
-		msg := cwMsg{Role: "assistant", ReasoningContent: resp.Thinking}
-		if resp.Text != "" {
-			msg.Content = marshalJSONString(resp.Text)
+		j := newJB(256 + len(resp.Text) + len(resp.Thinking) + len(resp.Calls)*128)
+		j.b = append(j.b, `{"id":"chatcmpl_1","object":"chat.completion","choices":[{"index":0,"delta":{},"message":{"role":"assistant"`...)
+		j.kv("reasoning_content", resp.Thinking)
+		j.kv("content", resp.Text)
+		if len(resp.Calls) > 0 {
+			j.openArr("tool_calls")
+			for _, tc := range resp.Calls {
+				j.elemObj()
+				j.kv("id", tc.ID)
+				j.kvAlways("type", "function")
+				j.openObj("function")
+				j.kvAlways("name", tc.Name)
+				j.kv("arguments", tc.Arguments)
+				j.b = append(j.b, '}', '}')
+			}
+			j.b = append(j.b, ']')
 		}
-		for _, c := range resp.Calls {
-			msg.ToolCalls = append(msg.ToolCalls, cwToolCall{ID: c.ID, Type: "function", Function: &cwToolFunc{Name: c.Name, Arguments: c.Arguments}})
-		}
-		ch := cwChunk{ID: "chatcmpl_1", Object: "chat.completion", Choices: []cwChoice{{Index: 0, Message: &msg, FinishReason: chatFinishOf(resp.Finish)}}}
+		j.b = append(j.b, '}')
+		j.kv("finish_reason", chatFinishOf(resp.Finish))
+		j.b = append(j.b, '}', ']')
 		if resp.Usage.Counted {
-			ch.Usage = buildChatUsage(resp.Usage)
+			j.openObj("usage")
+			j.kvInt("prompt_tokens", resp.Usage.Prompt)
+			j.kvInt("completion_tokens", resp.Usage.Completion)
+			if resp.Usage.CachedRead > 0 {
+				j.openObj("prompt_tokens_details")
+				j.kvInt("cached_tokens", resp.Usage.CachedRead)
+				j.b = append(j.b, '}')
+			}
+			if resp.Usage.Reasoning > 0 {
+				j.openObj("completion_tokens_details")
+				j.kvInt("reasoning_tokens", resp.Usage.Reasoning)
+				j.b = append(j.b, '}')
+			}
+			j.b = append(j.b, '}')
 		}
-		return json.Marshal(ch)
+		j.b = append(j.b, '}')
+		return j.b, nil
 	case PAnthropic:
-		blocks := make([]any, 0, 2+len(resp.Calls)+len(resp.ServerBlocks))
+		j := newJB(256 + len(resp.Text) + len(resp.Thinking) + len(resp.Calls)*128)
+		j.b = append(j.b, `{"id":"msg_1","type":"message","role":"assistant","content":[`...)
 		if resp.Thinking != "" {
-			blocks = append(blocks, aBlock{Type: "thinking", Thinking: resp.Thinking})
+			j.elemObj()
+			j.kvAlways("type", "thinking")
+			j.kv("thinking", resp.Thinking)
+			j.b = append(j.b, '}')
 		}
 		if resp.Text != "" {
-			blocks = append(blocks, aBlock{Type: "text", Text: resp.Text})
+			j.elemObj()
+			j.kvAlways("type", "text")
+			j.kv("text", resp.Text)
+			j.b = append(j.b, '}')
 		}
 		for _, sb := range resp.ServerBlocks {
 			if raw := bytes.TrimSpace(sb.ServerRaw); sb.SealedBy == PAnthropic && len(raw) > 0 && json.Valid(raw) {
-				blocks = append(blocks, json.RawMessage(raw))
+				j.elem()
+				j.b = append(j.b, raw...)
 			} else if sb.Text != "" {
-				blocks = append(blocks, aBlock{Type: "text", Text: sb.Text})
+				j.elemObj()
+				j.kvAlways("type", "text")
+				j.kv("text", sb.Text)
+				j.b = append(j.b, '}')
 			}
 		}
-		for _, c := range resp.Calls {
-			blocks = append(blocks, aBlock{Type: "tool_use", ID: c.ID, Name: c.Name, Input: validJSONObject(c.Arguments)})
+		for _, tc := range resp.Calls {
+			j.elemObj()
+			j.kvAlways("type", "tool_use")
+			j.kv("id", tc.ID)
+			j.kv("name", tc.Name)
+			j.kvValidObj("input", tc.Arguments)
+			j.b = append(j.b, '}')
 		}
-		return json.Marshal(struct {
-			ID         string `json:"id"`
-			Type       string `json:"type"`
-			Role       string `json:"role"`
-			Content    []any  `json:"content"`
-			StopReason string `json:"stop_reason"`
-			Usage      aUsage `json:"usage"`
-		}{
-			ID: "msg_1", Type: "message", Role: "assistant", Content: blocks, StopReason: stopReasonOf(resp.Finish),
-			Usage: aUsage{InputTokens: resp.Usage.Prompt, OutputTokens: resp.Usage.Completion, CacheReadInputTokens: resp.Usage.CachedRead, CacheCreationInputTokens: resp.Usage.CachedWrite},
-		})
+		j.b = append(j.b, ']')
+		j.kv("stop_reason", stopReasonOf(resp.Finish))
+		j.openObj("usage")
+		if resp.Usage.Prompt != 0 {
+			j.kvInt("input_tokens", resp.Usage.Prompt)
+		}
+		if resp.Usage.Completion != 0 {
+			j.kvInt("output_tokens", resp.Usage.Completion)
+		}
+		if resp.Usage.CachedRead != 0 {
+			j.kvInt("cache_read_input_tokens", resp.Usage.CachedRead)
+		}
+		if resp.Usage.CachedWrite != 0 {
+			j.kvInt("cache_creation_input_tokens", resp.Usage.CachedWrite)
+		}
+		j.b = append(j.b, '}', '}')
+		return j.b, nil
 	case PGemini:
-		var parts []gPart
+		j := newJB(256 + len(resp.Text) + len(resp.Thinking) + len(resp.Calls)*128)
+		j.b = append(j.b, `{"candidates":[{"content":{"role":"model","parts":[`...)
 		if resp.Thinking != "" {
-			tr := true
-			parts = append(parts, gPart{Text: resp.Thinking, Thought: &tr})
+			j.elemObj()
+			j.kv("text", resp.Thinking)
+			j.kvBool("thought", true)
+			j.b = append(j.b, '}')
 		}
 		if resp.Text != "" {
-			parts = append(parts, gPart{Text: resp.Text})
+			j.elemObj()
+			j.kv("text", resp.Text)
+			j.b = append(j.b, '}')
 		}
-		for _, c := range resp.Calls {
-			parts = append(parts, gPart{FunctionCall: &gFC{ID: c.ID, Name: c.Name, Args: validJSONObject(c.Arguments)}})
+		for _, tc := range resp.Calls {
+			j.elemObj()
+			j.openObj("functionCall")
+			j.kv("id", tc.ID)
+			j.kvAlways("name", tc.Name)
+			j.kvValidObj("args", tc.Arguments)
+			j.b = append(j.b, '}', '}')
 		}
 		var grounding json.RawMessage
 		for _, sb := range resp.ServerBlocks {
 			if sb.SealedBy == PGemini && len(sb.ServerRaw) > 0 {
 				switch sb.ServerType {
 				case "executable_code":
-					parts = append(parts, gPart{ExecutableCode: sb.ServerRaw})
+					if t := bytes.TrimSpace(sb.ServerRaw); json.Valid(t) {
+						j.elemObj()
+						j.key("executableCode")
+						j.b = append(j.b, t...)
+						j.b = append(j.b, '}')
+					}
 				case "code_execution_result":
-					parts = append(parts, gPart{CodeExecutionResult: sb.ServerRaw})
+					if t := bytes.TrimSpace(sb.ServerRaw); json.Valid(t) {
+						j.elemObj()
+						j.key("codeExecutionResult")
+						j.b = append(j.b, t...)
+						j.b = append(j.b, '}')
+					}
 				case "grounding":
 					grounding = sb.ServerRaw
 				}
 			}
 		}
-		g := gResp{Candidates: []gCandidate{{Content: gContent{Role: "model", Parts: parts}, FinishReason: geminiFinishOf(resp.Finish), GroundingMetadata: grounding}}}
+		j.b = append(j.b, ']', '}')
+		j.kv("finishReason", geminiFinishOf(resp.Finish))
+		j.kvRaw("groundingMetadata", grounding)
+		j.b = append(j.b, '}', ']')
 		if resp.Usage.Counted {
-			g.UsageMetadata = &gUsage{PromptTokenCount: resp.Usage.Prompt, CandidatesTokenCount: resp.Usage.Completion, ThoughtsTokenCount: resp.Usage.Reasoning, CachedContentTokenCount: resp.Usage.CachedRead}
+			j.openObj("usageMetadata")
+			if resp.Usage.Prompt != 0 {
+				j.kvInt("promptTokenCount", resp.Usage.Prompt)
+			}
+			if resp.Usage.Completion != 0 {
+				j.kvInt("candidatesTokenCount", resp.Usage.Completion)
+			}
+			if resp.Usage.Reasoning != 0 {
+				j.kvInt("thoughtsTokenCount", resp.Usage.Reasoning)
+			}
+			if resp.Usage.CachedRead != 0 {
+				j.kvInt("cachedContentTokenCount", resp.Usage.CachedRead)
+			}
+			j.b = append(j.b, '}')
 		}
-		return json.Marshal(g)
+		j.b = append(j.b, '}')
+		return j.b, nil
 	case PResponses:
-		var items []rItem
+		j := newJB(256 + len(resp.Text) + len(resp.Thinking) + len(resp.Calls)*128)
+		j.b = append(j.b, `{"id":"resp_1","object":"response","output":[`...)
 		if resp.Thinking != "" {
-			items = append(items, rItem{Type: "reasoning", Summary: []rSummaryPart{{Type: "summary_text", Text: resp.Thinking}}})
+			j.elemObj()
+			j.kvAlways("type", "reasoning")
+			j.openArr("summary")
+			j.elemObj()
+			j.kvAlways("type", "summary_text")
+			j.kv("text", resp.Thinking)
+			j.b = append(j.b, '}', ']', '}')
 		}
 		if resp.Text != "" {
-			items = append(items, rItem{Type: "message", Role: "assistant", Content: mustJSON([]rContentPart{{Type: "output_text", Text: resp.Text}})})
+			j.elemObj()
+			j.kvAlways("type", "message")
+			j.kvAlways("role", "assistant")
+			j.openArr("content")
+			j.elemObj()
+			j.kvAlways("type", "output_text")
+			j.kv("text", resp.Text)
+			j.b = append(j.b, '}', ']', '}')
 		}
-		for _, c := range resp.Calls {
-			items = append(items, rItem{Type: "function_call", CallID: c.ID, Name: c.Name, Arguments: c.Arguments})
+		for _, tc := range resp.Calls {
+			j.elemObj()
+			j.kvAlways("type", "function_call")
+			j.kv("call_id", tc.ID)
+			j.kv("name", tc.Name)
+			j.kv("arguments", tc.Arguments)
+			j.b = append(j.b, '}')
 		}
-		u := rUsage{InputTokens: resp.Usage.Prompt, OutputTokens: resp.Usage.Completion}
+		j.b = append(j.b, ']')
+		j.kv("status", responsesStatusOf(resp.Finish))
+		j.openObj("usage")
+		if resp.Usage.Prompt != 0 {
+			j.kvInt("input_tokens", resp.Usage.Prompt)
+		}
+		if resp.Usage.Completion != 0 {
+			j.kvInt("output_tokens", resp.Usage.Completion)
+		}
 		if resp.Usage.CachedRead > 0 {
-			u.InputTokensDetails = &rUsageDetails{CachedTokens: resp.Usage.CachedRead}
+			j.openObj("input_tokens_details")
+			j.kvInt("cached_tokens", resp.Usage.CachedRead)
+			j.b = append(j.b, '}')
 		}
 		if resp.Usage.Reasoning > 0 {
-			u.OutputTokensDetails = &rOutUsageDetails{ReasoningTokens: resp.Usage.Reasoning}
+			j.openObj("output_tokens_details")
+			j.kvInt("reasoning_tokens", resp.Usage.Reasoning)
+			j.b = append(j.b, '}')
 		}
-		return json.Marshal(struct {
-			ID     string  `json:"id"`
-			Object string  `json:"object"`
-			Output []rItem `json:"output"`
-			Status string  `json:"status"`
-			Usage  rUsage  `json:"usage"`
-		}{ID: "resp_1", Object: "response", Output: items, Status: responsesStatusOf(resp.Finish), Usage: u})
+		j.b = append(j.b, '}', '}')
+		return j.b, nil
 	case PBedrock:
 		return encodeBedrockWhole(resp)
 	}
@@ -544,7 +1178,9 @@ func (s *sseScanner) Next() (event string, data []byte, ok bool, err error) {
 	}
 	for {
 		line, rerr := s.readLine()
-		line = bytes.TrimRight(line, "\r\n")
+		for len(line) > 0 && (line[len(line)-1] == '\n' || line[len(line)-1] == '\r') {
+			line = line[:len(line)-1]
+		}
 		if len(line) == 0 {
 			if s.dataBuf.Len() > 0 {
 				ev := s.eventName
@@ -558,24 +1194,24 @@ func (s *sseScanner) Next() (event string, data []byte, ok bool, err error) {
 			}
 			s.eventName = ""
 		} else if line[0] != ':' {
-			if colon := bytes.IndexByte(line, ':'); colon >= 0 {
-				field := line[:colon]
-				val := line[colon+1:]
+			if len(line) >= 5 && string(line[:5]) == "data:" {
+				val := line[5:]
 				if len(val) > 0 && val[0] == ' ' {
 					val = val[1:]
 				}
-				switch string(field) {
-				case "event":
-					if bytes.Equal(val, kwError) {
-						s.eventName = "error"
-					} else {
-						s.eventName = ""
-					}
-				case "data":
-					if s.dataBuf.Len() > 0 {
-						s.dataBuf.WriteByte('\n')
-					}
-					s.dataBuf.Write(val)
+				if s.dataBuf.Len() > 0 {
+					s.dataBuf.WriteByte('\n')
+				}
+				s.dataBuf.Write(val)
+			} else if len(line) >= 6 && string(line[:6]) == "event:" {
+				val := line[6:]
+				if len(val) > 0 && val[0] == ' ' {
+					val = val[1:]
+				}
+				if bytes.Equal(val, kwError) {
+					s.eventName = "error"
+				} else {
+					s.eventName = ""
 				}
 			}
 		}
@@ -1402,14 +2038,6 @@ func resolveReasoning(r *Request) string {
 		return budgetToEffort(r.ThinkingBudget)
 	}
 	return ""
-}
-
-func unmarshalKeepRaw[T any](data []byte, raw *json.RawMessage, dst *T) error {
-	if err := json.Unmarshal(data, dst); err != nil {
-		return err
-	}
-	*raw = append([]byte(nil), data...)
-	return nil
 }
 
 func estimateBuildBytes(r *Request) int {

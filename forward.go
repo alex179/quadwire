@@ -509,22 +509,24 @@ func (g *Gateway) serve(w http.ResponseWriter, r *http.Request, body []byte) {
 	var exactKey, promptText string
 	var cacheable bool
 	if cfg.cache != nil || cfg.semCache != nil {
-		if parsedReq, perr := Parse(clientProto, body); perr == nil && isDeterministicCacheable(parsedReq) {
+		if isDeterministicCacheableRaw(body) {
 			cacheable = true
 			exactKey = exactCacheKey(clientProto, model, body)
-			if cfg.semCache != nil {
-				promptText = extractPromptText(parsedReq)
-			}
 			if cfg.cache != nil {
 				if hit, ok := cfg.cache.Get(ctx, exactKey); ok {
 					g.writeCacheHit(w, hit, &traceRes)
 					return
 				}
 			}
-			if cfg.semCache != nil && promptText != "" {
-				if hit, ok := cfg.semCache.Lookup(ctx, model, promptText); ok {
-					g.writeCacheHit(w, hit, &traceRes)
-					return
+			if cfg.semCache != nil {
+				if parsedReq, perr := Parse(clientProto, body); perr == nil {
+					promptText = extractPromptText(parsedReq)
+					if promptText != "" {
+						if hit, ok := cfg.semCache.Lookup(ctx, model, promptText); ok {
+							g.writeCacheHit(w, hit, &traceRes)
+							return
+						}
+					}
 				}
 			}
 		}

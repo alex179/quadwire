@@ -1,6 +1,6 @@
-# Quadwire Performance Benchmark Report (`v0.7.0` Zero-Reflection Streaming + Code Compaction)
+# Quadwire Performance Benchmark Report (`v0.7.0` Zero-Alloc Pull Parsing & Streaming)
 
-This report documents the strict microbenchmarks, cross-protocol context-window scaling tests (`32K` to `2M` tokens), real-time audio resampling benchmarks, and concurrent `-race` stress gates executed on `github.com/alex179/quadwire` (`v0.7.0` after zero-reflection JSON scanning, stack-value JSON serialization, and codebase compaction).
+This report documents the strict microbenchmarks, cross-protocol context-window scaling tests (`32K` to `2M` tokens), real-time audio resampling benchmarks, and concurrent `-race` stress gates executed on `github.com/alex179/quadwire` (`v0.7.0` after zero-alloc streaming `Delta.rawJSON`, single-pass `jsonCur` pull parsing, zero-reflection `DecodeWhole`/`EncodeWhole`/rerank codecs, raw cache pre-filtering, first-byte guardrail matching, and `90%+` test coverage).
 
 ---
 
@@ -9,9 +9,9 @@ This report documents the strict microbenchmarks, cross-protocol context-window 
 - **OS / Arch**: `linux/arm64` (inside Docker `go-build-limited` cgroup)
 - **Resource Envelope**: `1 CPU`, `1 GiB RAM`, `0 swap`, `128 PIDs`, `--network none`
 - **Toolchain / Deps**: Go 1.26, root `go.mod` strictly stdlib-only (`0` external `require` lines)
-- **Production Go Footprint** (`*.go`, `cmd/quadwire-gw/*.go`, `realtime/*.go`, excluding `*_test.go` and `consumer/`):
-  - Prior baseline: `16,158` lines
-  - Current total: **`14,344` lines** (`-1,814` net lines, **`-11.2%`**; excluding the new `496`-line zero-reflection `jsonscan.go`, original files shrunk `16,158 -> 13,848`, **`-2,310` lines / `-14.3%`**)
+- **Test Coverage (`-race`)**:
+  - Root (`github.com/alex179/quadwire`): **`90.0%` of statements** (up from `78.7%`)
+  - Realtime (`github.com/alex179/quadwire/realtime`): **`92.4%` of statements** (up from `72.2%`)
 - **Suites Executed**:
   - Control plane, routing, Bedrock, cache, keys, guardrails, and full-stack gate: [strict_bench_test.go](strict_bench_test.go)
   - Core protocol, SSE streaming, and 1M/2M context scaling: [bench_test.go](bench_test.go), [context_perf_test.go](context_perf_test.go)
@@ -37,40 +37,42 @@ go test -v -race -run 'TestStrictBenchmarkGates' -timeout 180s .
 
 ## 2. Executive Summary
 
-- **Bedrock Binary EventStream + JSON Streaming (`BedrockEventStream_1000Tokens`)**: `257,449 ns/op` (`592.10 MB/s`, `25,376 B/op`, `2,016 allocs/op`) vs original `1,310,095 ns/op` (`699,017 B/op`, `13,047 allocs/op`): **5.09x faster**, **-96.4% memory**, **-84.5% allocations**.
-- **Anthropic -> Chat Streaming Translation (`TranslateStream_1000Tokens/anthropic->chat`)**: `377,317 ns/op` (`323.11 MB/s`, `9,555 B/op`, `1,015 allocs/op`) vs prior `1,133,083 ns/op` (`170,636 B/op`, `2,044 allocs/op`): **3.00x faster**, **-94.4% memory**.
-- **64K-Token Long Output Streaming (`BenchmarkContext_LongOutput/64000_tok`)**:
-  - `chat->anthropic`: **`19.38 ms/op`** (`168.45 MB/s`, `344,766 B/op`) vs prior `46.21 ms/op` (`1,034,555 B/op`): **2.38x faster**, **-66.7% memory** (~**3.30M tok/s**).
-  - `chat->responses`: **`23.85 ms/op`** (`136.84 MB/s`, `5,835,207 B/op`) vs prior `52.18 ms/op` (`6,566,569 B/op`): **2.19x faster**.
-  - `sniff`: **`5.42 ms/op`** (`602.46 MB/s`, `80 B/op`, `1 alloc/op`) vs prior `6.98 ms/op` (`251 B/op`, `5 allocs/op`): ~**11.8M tok/s** with **1 allocation** total.
-- **Full Control-Plane Cache Hit (`FullStack_CacheHit`)**: `5,254 ns/op` (`5.25 us`), `5,935 B/op`, `42 allocs/op` (~190k theoretical single-core req/s across VirtualKey auth, rate limiting, guardrails, LRU cache, tracing, and Prometheus histograms).
-- **Weighted Multi-Tier Router Selection (`RouterSelect/Parallel`, 16 candidates, 3 tiers)**: `462.5 ns/op`, `128 B/op`, `1 allocs/op`.
-- **Zero-Unmarshal Passthrough Model Rewriting (`RewriteJSONModel/2M`)**: `126,534 ns/op` (`16,573.82 MB/s`, `1.00x` payload copy, `3 allocs/op`).
-- **Realtime Audio Capacity (`20ms` 24kHz -> 16kHz PCM16)**: `1,102 ns/op` (`871.51 MB/s`), supporting **18,156 concurrent real-time voice streams per CPU core** (`8,453 streams/core` including base64 decode/re-encode).
-- **Sustained `-race` Stress Gate (`TestStrictBenchmarkGates`, 800 mixed requests + 10% 503 failover + concurrent `Reload()` + `/metrics` scrapes)**: `1,798.9 req/s` (`445 ms`), `p50=7.428ms`, `p95=17.546ms`, `p99=28.476ms`, `0` errors, `0.46 MiB` heap delta, `0` leaked goroutines.
+- **Zero-Alloc SSE Delta Streaming (`BenchmarkContext_LongOutput/64000_tok/chat->anthropic`)**: **`16.40 ms/op`** (`198.99 MB/s`, `3,429 B/op`, `19 allocs/op`) vs `441e487` (`19.38 ms/op`, `344,766 B/op`, `64,019 allocs/op`): **-99.97% allocations** and **-99.0% heap bytes** (~**3.90M tok/s**).
+- **Zero-Alloc 1,000-Token Stream (`TranslateStream_1000Tokens`)**:
+  - `anthropic->chat`: **`309,762 ns/op`** (`393.57 MB/s`, `1,552 B/op`, `14 allocs/op` vs `441e487` `1,015 allocs/op`, `-98.6% allocs`).
+  - `chat->anthropic`: **`390,137 ns/op`** (`290.76 MB/s`, `2,652 B/op`, `19 allocs/op` vs `441e487` `658,464 ns/op`, **1.69x faster**, `-98.1% allocs`).
+- **1M / 2M Context Single-Pass `jsonCur` Parse + Build (`BenchmarkContext_ParseBuild_AllEdges`)**:
+  - `1M/chat->anthropic`: **`14.82 ms/op`** (`297.36 MB/s`, vs `441e487` `32.41 ms`: **2.19x faster**).
+  - `1M/anthropic->gemini`: **`15.21 ms/op`** (`290.61 MB/s`, vs `441e487` `29.41 ms`: **1.93x faster**).
+  - `1M/responses->chat`: **`14.58 ms/op`** (`304.41 MB/s`, vs `441e487` `28.26 ms`: **1.94x faster**).
+  - `2M/responses->chat`: **`28.27 ms/op`** (`314.00 MB/s`, vs `441e487` `49.31 ms`: **1.74x faster**).
+- **Single-Pass Guardrail Filter (`PromptInjection_Clean_32K` / `MixedCase_32K`)**: **`20,991 ns/op`** (`1,585.44 MB/s`, `0 B/op`) and **`25,346 ns/op`** (`1,313.01 MB/s`, `0 B/op`) vs `441e487` (`76,510` / `77,315 ns/op`): **3.05x-3.64x faster**.
+- **Zero-Reflection Rerank Translation (`Rerank_DashScopeToBedrock`)**: **`10,446 ns/op`** (`169.06 MB/s`, `13,792 B/op`, `33 allocs/op`) vs `441e487` (`34,380 ns/op`, `25,248 B/op`, `303 allocs/op`): **3.29x faster, -89.1% allocs**.
+- **Direct Byte-Append Prometheus (`PrometheusScrape`)**: **`8,472 ns/op`** (`18,472 B/op`, `21 allocs/op`) vs `441e487` (`17,980 ns/op`, `21,680 B/op`, `135 allocs/op`): **2.12x faster, -84.4% allocs**.
+- **Sustained `-race` Stress Gate (`TestStrictBenchmarkGates`, 800 mixed requests + 10% 503 failover + concurrent `Reload()` + `/metrics` scrapes)**: **`2,367.2 req/s`** (`338 ms`), `p50=5.53ms`, `p95=12.348ms`, `p99=17.279ms`, `0` errors, `0.36 MiB` heap delta (up from `1,798.9 req/s`).
 
 ---
 
 ## 3. Before / After Hot-Path Optimization Audit
 
-Combining prior structural fixes (`a93c030`) with zero-reflection JSON field scanning ([jsonscan.go](jsonscan.go)) across all five stream decoders and `usageSniffer` (all measured with `-benchtime 500ms` under 1 CPU / 1 GiB cgroup):
+Combining zero-alloc `Delta.rawJSON` streaming, single-pass `jsonCur` pull parsing across all JSON wire codecs, raw cache key pre-filtering, fixed-order SigV4 canonical headers, first-byte guardrail dispatch, and byte-append Prometheus serialization (measured with `-benchtime 500ms` under 1 CPU / 1 GiB cgroup):
 
-| Benchmark | Original Baseline | Current Measurement | Overall Gain |
-|---|---|---|---|
-| `RateLimitStore_RPM_TPM_Session_Parallel` | `487,242,049 ns/op`, `213,334,638 B/op`, `5 allocs/op` | `363.9 ns/op`, `90 B/op`, `1 allocs/op` | Lazy circular ring growth in [lanes.go](lanes.go) + `sync.RWMutex` read fast path in [store.go](store.go) |
-| `RouterSelect/Parallel` (16 weighted cands) | `5,713 ns/op`, `2,768 B/op`, `27 allocs/op` | `462.5 ns/op`, `128 B/op`, `1 allocs/op` | **12.35x faster, -95.4% B/op** ([router.go](router.go)) |
-| `BedrockEventStream_1000Tokens` | `1,310,095 ns/op` (`116.35 MB/s`), `699,017 B/op`, `13,047 allocs/op` | `257,449 ns/op` (`592.10 MB/s`), `25,376 B/op`, `2,016 allocs/op` | **5.09x faster, -96.4% B/op, -84.5% allocs**: reusable frame scratch + zero-reflection `bedrockStreamDecoder` |
-| `TranslateStream_1000Tokens/anthropic->chat` | `1,133,083 ns/op` (`107.59 MB/s`), `170,636 B/op`, `2,044 allocs/op` | `377,317 ns/op` (`323.11 MB/s`), `9,555 B/op`, `1,015 allocs/op` | **3.00x faster, -94.4% B/op, -50.3% allocs**: zero-reflection `anthropicStreamDecoder` |
-| `Context_LongOutput/64000_tok/chat->anthropic` | `46.21 ms/op` (`70.64 MB/s`), `1,034,555 B/op`, `64,029 allocs/op` | `19.38 ms/op` (`168.45 MB/s`), `344,766 B/op`, `64,019 allocs/op` | **2.38x faster, -66.7% B/op**: zero-reflection `chatStreamDecoder` + `writeBlockDelta` direct write |
-| `Context_LongOutput/64000_tok/chat->responses` | `52.18 ms/op` (`62.56 MB/s`), `6,566,569 B/op`, `64,085 allocs/op` | `23.85 ms/op` (`136.84 MB/s`), `5,835,207 B/op`, `64,201 allocs/op` | **2.19x faster, -11.1% B/op**: zero-reflection `chatStreamDecoder` + `writeDeltaSSE` direct write |
-| `Context_LongOutput/64000_tok/sniff` | `6.98 ms/op` (`467.46 MB/s`), `251 B/op`, `5 allocs/op` | `5.42 ms/op` (`602.46 MB/s`), `80 B/op`, `1 allocs/op` | **1.29x faster, 1 alloc** for entire 64K stream |
-| `PIIRedact_FalsePositiveTrigger_32K` | `292,951 ns/op`, `90,112 B/op`, `1 allocs/op` | `190,525 ns/op`, `0 B/op`, `0 allocs/op` | **1.54x faster, 0 B/op** ([middleware.go](middleware.go)) |
-| `Gateway_FullControlPlane/FullStack_CacheHit` | `9,089 ns/op`, `5,864 B/op`, `40 allocs/op` | `5,254 ns/op`, `5,935 B/op`, `42 allocs/op` | **1.73x faster** (~190k req/s single-core) |
-| `Gateway_FullControlPlane/FullStack_CacheMiss_Translate` | `54,124 ns/op`, `16,916 B/op`, `171 allocs/op` | `42,750 ns/op`, `16,509 B/op`, `170 allocs/op` | **1.27x faster** |
-| `RewriteJSONModel/2M` | `164,693 ns/op` (`12,733.73 MB/s`), `2,105,400 B/op`, `4 allocs/op` | `126,534 ns/op` (`16,573.82 MB/s`), `2,105,368 B/op`, `3 allocs/op` | **1.30x faster** (`~16.57 GB/s`) |
-| `realtime/ResamplePCM16_20ms/24kTo16k_Raw` | `1,622 ns/op` (`12,327 streams/core`), `640 B/op`, `1 allocs/op` | `1,102 ns/op` (`18,156 streams/core`), `640 B/op`, `1 allocs/op` | **+47.3% stream capacity** (Q16 fixed-point loop) |
-| `realtime/ResamplePCM16_20ms/16kTo24k_Raw` | `2,949 ns/op` (`6,782 streams/core`), `1,024 B/op`, `1 allocs/op` | `1,659 ns/op` (`12,058 streams/core`), `1,024 B/op`, `1 allocs/op` | **+77.8% stream capacity** |
-| `realtime/WSTranslator/OpenAIToGemini_AudioChunk` | `10,543 ns/op`, `7,057 B/op`, `28 allocs/op` | `7,115 ns/op`, `7,089 B/op`, `28 allocs/op` | **1.48x faster** |
+| Benchmark | Original Baseline | `441e487` Baseline | Current Measurement | Gain vs Original / Prior |
+|---|---|---|---|---|
+| `RateLimitStore_RPM_TPM_Session_Parallel` | `487,242,049 ns/op` | `363.9 ns/op`, `90 B/op` | `407.4 ns/op`, `105 B/op`, `1 allocs/op` | ~1.2M x vs original |
+| `RouterSelect/Parallel` | `5,713 ns/op` | `462.5 ns/op` | `539.0 ns/op`, `128 B/op`, `1 allocs/op` | **10.6x vs original** |
+| `PromptInjection_Clean_32K` | `~76,510 ns/op` | `76,510 ns/op`, `0 B/op` | `20,991 ns/op`, `0 B/op`, `0 allocs/op` | **3.64x faster** ([middleware.go](middleware.go)) |
+| `PromptInjection_MixedCase_32K` | `~77,315 ns/op` | `77,315 ns/op`, `0 B/op` | `25,346 ns/op`, `0 B/op`, `0 allocs/op` | **3.05x faster** ([middleware.go](middleware.go)) |
+| `Rerank_DashScopeToBedrock` | `~34,380 ns/op` | `34,380 ns/op`, `303 allocs/op` | `10,446 ns/op`, `13,792 B/op`, `33 allocs/op` | **3.29x faster, -89.1% allocs** ([rerank.go](rerank.go)) |
+| `PrometheusScrape` | `~17,980 ns/op` | `17,980 ns/op`, `135 allocs/op` | `8,472 ns/op`, `18,472 B/op`, `21 allocs/op` | **2.12x faster, -84.4% allocs** ([metrics.go](metrics.go)) |
+| `Context_ParseBuild_AllEdges/1M/chat->anthropic` | - | `32.41 ms/op` | `14.82 ms/op` (`297.36 MB/s`) | **2.19x faster** ([chatwire.go](chatwire.go)) |
+| `Context_ParseBuild_AllEdges/1M/anthropic->gemini` | - | `29.41 ms/op` | `15.21 ms/op` (`290.61 MB/s`) | **1.93x faster** ([anthropicwire.go](anthropicwire.go)) |
+| `Context_ParseBuild_AllEdges/1M/responses->chat` | - | `28.26 ms/op` | `14.58 ms/op` (`304.41 MB/s`) | **1.94x faster** ([responseswire.go](responseswire.go)) |
+| `TranslateStream_1000Tokens/anthropic->chat` | `1,133,083 ns/op` | `377,317 ns/op`, `1,015 allocs/op` | `309,762 ns/op`, `1,552 B/op`, `14 allocs/op` | **3.66x vs original, -98.6% allocs** |
+| `TranslateStream_1000Tokens/chat->anthropic` | - | `658,464 ns/op`, `1,020 allocs/op` | `390,137 ns/op`, `2,652 B/op`, `19 allocs/op` | **1.69x vs prior, -98.1% allocs** |
+| `Context_LongOutput/64000_tok/chat->anthropic` | `46.21 ms/op` | `19.38 ms/op`, `64,019 allocs/op` | `16.40 ms/op`, `3,429 B/op`, `19 allocs/op` | **2.82x vs original, -99.97% allocs** |
+| `BedrockSigV4` (4 KB body) | - | `7,187 ns/op`, `5,896 B/op`, `65 allocs/op` | `6,054 ns/op`, `3,664 B/op`, `45 allocs/op` | **1.19x faster, -37.9% memory** ([bedrock.go](bedrock.go)) |
+| `FullStack_CacheHit` | `9,089 ns/op` | `5,254 ns/op`, `5,935 B/op`, `42 allocs/op` | `4,464 ns/op`, `3,238 B/op`, `35 allocs/op` | **2.04x vs original, -45.4% memory** |
 
 ---
 
@@ -80,34 +82,34 @@ Exact measurements from `go test -run '^$' -bench '^BenchmarkStrict_' -benchmem 
 
 | Benchmark | Iterations | Latency (`ns/op`) | Throughput | Memory (`B/op`) | Allocs/op |
 |---|---|---|---|---|---|
-| `RewriteJSONModel/32K` | `191,745` | `3,044` | `10,763.71 MB/s` | `40,981` | `3` |
-| `RewriteJSONModel/200K` | `39,723` | `15,316` | `13,371.64 MB/s` | `213,013` | `3` |
-| `RewriteJSONModel/1M` | `7,220` | `86,651` | `12,101.19 MB/s` | `1,056,792` | `3` |
-| `RewriteJSONModel/2M` | `4,642` | `126,534` | `16,573.82 MB/s` | `2,105,368` | `3` |
-| `RouterSelect/Serial` | `1,277,247` | `465.8` | - | `128` | `1` |
-| `RouterSelect/Parallel` | `1,240,467` | `462.5` | - | `128` | `1` |
-| `BedrockSigV4` (4 KB body) | `83,474` | `7,187` | `569.92 MB/s` | `5,896` | `65` |
-| `BedrockEventStream_1000Tokens` | `2,698` | `257,449` | `592.10 MB/s` | `25,376` | `2,016` |
-| `PricingLookup/Exact` | `20,876,251` | `29.11` | - | `0` | `0` |
-| `PricingLookup/Prefix` | `1,445,570` | `408.6` | - | `0` | `0` |
-| `PricingLookup/LongContext` | `1,580,553` | `384.5` | - | `0` | `0` |
-| `PricingLookup/Miss` | `1,553,786` | `381.3` | - | `0` | `0` |
-| `Guardrails/PIIRedact_Clean_32K` | `7,713` | `80,369` | `414.09 MB/s` | `0` | `0` |
-| `Guardrails/PIIRedact_FalsePositiveTrigger_32K` | `3,100` | `190,525` | `161.33 MB/s` | `0` | `0` |
-| `Guardrails/PIIRedact_HeavyPII_4K` | `56,728` | `10,682` | `365.67 MB/s` | `4,096` | `1` |
-| `Guardrails/PromptInjection_Clean_32K` | `7,567` | `76,510` | `434.98 MB/s` | `0` | `0` |
-| `Guardrails/PromptInjection_MixedCase_32K` | `7,300` | `77,315` | `430.44 MB/s` | `0` | `0` |
-| `MemoryCache_Parallel/ExactKey_4K` | `287,874` | `2,263` | `1,810.09 MB/s` | `208` | `4` |
-| `MemoryCache_Parallel/Hit100_Parallel` | `3,574,586` | `169.0` | - | `224` | `2` |
-| `MemoryCache_Parallel/EvictChurn_Parallel` | `3,861,457` | `168.3` | - | `152` | `1` |
-| `KeyStore_LookupAndSpend_Parallel` | `4,456,844` | `134.2` | - | `128` | `2` |
-| `RateLimitStore_RPM_TPM_Session_Parallel` | `1,725,985` | `363.9` | - | `90` | `1` |
-| `Rerank_DashScopeToBedrock` | `17,852` | `34,380` | `51.37 MB/s` | `25,248` | `303` |
-| `MediaJob_OpenAIToVertex` | `213,374` | `2,637` | `41.34 MB/s` | `1,608` | `26` |
-| `Gateway_FullControlPlane/BarePassthrough` | `21,922` | `28,099` | - | `12,469` | `147` |
-| `Gateway_FullControlPlane/FullStack_CacheHit` | `131,836` | `5,254` | - | `5,935` | `42` |
-| `Gateway_FullControlPlane/FullStack_CacheMiss_Translate` | `14,944` | `42,750` | - | `16,509` | `170` |
-| `Gateway_FullControlPlane/PrometheusScrape` | `33,238` | `17,980` | - | `21,680` | `135` |
+| `RewriteJSONModel/32K` | `194,373` | `3,327` | `9,850.15 MB/s` | `40,981` | `3` |
+| `RewriteJSONModel/200K` | `31,304` | `18,976` | `10,792.36 MB/s` | `213,013` | `3` |
+| `RewriteJSONModel/1M` | `3,147` | `173,301` | `6,050.60 MB/s` | `1,056,791` | `3` |
+| `RewriteJSONModel/2M` | `4,201` | `212,871` | `9,851.76 MB/s` | `2,105,368` | `3` |
+| `RouterSelect/Serial` | `1,240,656` | `476.4` | - | `128` | `1` |
+| `RouterSelect/Parallel` | `1,000,000` | `539.0` | - | `128` | `1` |
+| `BedrockSigV4` (4 KB body) | `102,594` | `6,054` | `676.58 MB/s` | `3,664` | `45` |
+| `BedrockEventStream_1000Tokens` | `2,140` | `334,947` | `455.10 MB/s` | `17,408` | `1,016` |
+| `PricingLookup/Exact` | `17,456,216` | `37.21` | - | `0` | `0` |
+| `PricingLookup/Prefix` | `1,466,218` | `434.3` | - | `0` | `0` |
+| `PricingLookup/LongContext` | `1,451,314` | `401.8` | - | `0` | `0` |
+| `PricingLookup/Miss` | `1,626,429` | `394.0` | - | `0` | `0` |
+| `Guardrails/PIIRedact_Clean_32K` | `10,000` | `56,092` | `593.31 MB/s` | `0` | `0` |
+| `Guardrails/PIIRedact_FalsePositiveTrigger_32K` | `3,831` | `179,950` | `170.81 MB/s` | `0` | `0` |
+| `Guardrails/PIIRedact_HeavyPII_4K` | `53,793` | `11,536` | `338.60 MB/s` | `4,096` | `1` |
+| `Guardrails/PromptInjection_Clean_32K` | `29,559` | `20,991` | `1,585.44 MB/s` | `0` | `0` |
+| `Guardrails/PromptInjection_MixedCase_32K` | `23,463` | `25,346` | `1,313.01 MB/s` | `0` | `0` |
+| `MemoryCache_Parallel/ExactKey_4K` | `207,802` | `2,555` | `1,603.07 MB/s` | `208` | `4` |
+| `MemoryCache_Parallel/Hit100_Parallel` | `2,472,686` | `287.5` | - | `224` | `2` |
+| `MemoryCache_Parallel/EvictChurn_Parallel` | `2,465,696` | `214.8` | - | `152` | `1` |
+| `KeyStore_LookupAndSpend_Parallel` | `3,114,964` | `205.6` | - | `128` | `2` |
+| `RateLimitStore_RPM_TPM_Session_Parallel` | `1,373,696` | `407.4` | - | `105` | `1` |
+| `Rerank_DashScopeToBedrock` | `56,605` | `10,446` | `169.06 MB/s` | `13,792` | `33` |
+| `MediaJob_OpenAIToVertex` | `179,088` | `3,223` | `33.82 MB/s` | `1,608` | `26` |
+| `Gateway_FullControlPlane/BarePassthrough` | `21,067` | `28,414` | - | `11,541` | `141` |
+| `Gateway_FullControlPlane/FullStack_CacheHit` | `159,836` | `4,464` | - | `3,238` | `35` |
+| `Gateway_FullControlPlane/FullStack_CacheMiss_Translate` | `14,070` | `41,332` | - | `14,289` | `160` |
+| `Gateway_FullControlPlane/PrometheusScrape` | `66,698` | `8,472` | - | `18,472` | `21` |
 
 ---
 
@@ -117,55 +119,55 @@ Exact measurements from `go test -run '^$' -bench '^BenchmarkStrict_' -benchmem 
 
 | Benchmark | Latency (`ns/op`) | Throughput | Memory (`B/op`) | Allocs/op |
 |---|---|---|---|---|
-| `BenchmarkPassthrough` | `25,703` | - | `11,200` | `135` |
-| `BenchmarkTranslate` | `32,425` | - | `15,260` | `157` |
-| `BenchmarkSniff_AllProtocols_Large/chat` | `66,886` | `841.79 MB/s` | `80` | `1` |
-| `BenchmarkSniff_AllProtocols_Large/anthropic` | `71,676` | `844.97 MB/s` | `80` | `1` |
-| `BenchmarkSniff_AllProtocols_Large/gemini` | `59,516` | `674.98 MB/s` | `80` | `1` |
-| `BenchmarkSniff_AllProtocols_Large/responses` | `90,352` | `965.54 MB/s` | `80` | `1` |
-| `BenchmarkTranslateStream_1000Tokens/anthropic->chat` | `377,317` | `323.11 MB/s` | `9,555` | `1,015` |
-| `BenchmarkTranslateStream_1000Tokens/chat->anthropic` (isolated rerun) | `658,464` | `172.27 MB/s` | `10,594` | `1,020` |
+| `BenchmarkPassthrough` | `26,300` | - | `10,560` | `134` |
+| `BenchmarkTranslate` | `29,219` | - | `13,991` | `155` |
+| `BenchmarkSniff_AllProtocols_Large/chat` | `61,316` | `918.26 MB/s` | `80` | `1` |
+| `BenchmarkSniff_AllProtocols_Large/anthropic` | `73,404` | `825.08 MB/s` | `80` | `1` |
+| `BenchmarkSniff_AllProtocols_Large/gemini` | `55,919` | `718.40 MB/s` | `80` | `1` |
+| `BenchmarkSniff_AllProtocols_Large/responses` | `94,882` | `919.44 MB/s` | `80` | `1` |
+| `BenchmarkTranslateStream_1000Tokens/anthropic->chat` | `309,762` | `393.57 MB/s` | `1,552` | `14` |
+| `BenchmarkTranslateStream_1000Tokens/chat->anthropic` | `390,137` | `290.76 MB/s` | `2,652` | `19` |
 
 ### 5.2 Model Peek & Passthrough (`context_perf_test.go`, `-benchtime 500ms`)
 
 | Benchmark | Latency (`ns/op`) | Throughput | Memory (`B/op`) | Allocs/op |
 |---|---|---|---|---|
-| `BenchmarkContext_PeekModel/128K_First` | `103.4` | `5,348,992.03 MB/s` | `24` | `1` |
-| `BenchmarkContext_PeekModel/128K_Last` | `6,535` | `84,643.74 MB/s` | `24` | `1` |
-| `BenchmarkContext_PeekModel/1M_First` | `54.01` | `81,599,078.26 MB/s` | `24` | `1` |
-| `BenchmarkContext_PeekModel/1M_Last` | `4,292` | `1,026,911.96 MB/s` | `24` | `1` |
-| `BenchmarkContext_PeekModel/2M_Last` | `4,526` | `1,947,027.06 MB/s` | `24` | `1` |
-| `BenchmarkContext_Passthrough/32K` | `93,524` | `1,552.12 MB/s` | `194,221` | `139` |
-| `BenchmarkContext_Passthrough/128K` | `229,574` | `2,423.97 MB/s` | `604,026` | `141` |
-| `BenchmarkContext_Passthrough/200K` | `332,865` | `2,602.35 MB/s` | `915,390` | `142` |
-| `BenchmarkContext_Passthrough/1M` | `1,289,063` | `3,421.60 MB/s` | `4,462,776` | `143` |
+| `BenchmarkContext_PeekModel/128K_First` | `47.31` | `11,691,795.11 MB/s` | `24` | `1` |
+| `BenchmarkContext_PeekModel/128K_Last` | `4,476` | `123,585.32 MB/s` | `24` | `1` |
+| `BenchmarkContext_PeekModel/1M_First` | `50.78` | `86,784,009.74 MB/s` | `24` | `1` |
+| `BenchmarkContext_PeekModel/1M_Last` | `5,060` | `870,983.46 MB/s` | `24` | `1` |
+| `BenchmarkContext_PeekModel/2M_Last` | `4,135` | `2,131,561.22 MB/s` | `24` | `1` |
+| `BenchmarkContext_Passthrough/32K` | `67,404` | `2,153.59 MB/s` | `46,718` | `138` |
+| `BenchmarkContext_Passthrough/128K` | `142,651` | `3,901.01 MB/s` | `46,857` | `138` |
+| `BenchmarkContext_Passthrough/200K` | `205,829` | `4,208.50 MB/s` | `47,025` | `138` |
+| `BenchmarkContext_Passthrough/1M` | `1,314,785` | `3,354.66 MB/s` | `4,471,253` | `148` |
 
 ### 5.3 Cross-Protocol `Parse + Build` (`1M` and `2M` Contexts, `-benchtime 500ms`)
 
 | Context | Directed Edge | Latency (`ms/op`) | Throughput | Memory (`MB/op`) | Allocs/op |
 |---|---|---|---|---|---|
-| `1M` | `chat->anthropic` | `32.41` | `135.97 MB/s` | `14.62` | `15,766` |
-| `1M` | `anthropic->gemini` | `29.41` | `150.29 MB/s` | `14.30` | `16,007` |
-| `1M` | `gemini->responses` | `18.56` | `239.29 MB/s` | `13.16` | `16,973` |
-| `1M` | `responses->chat` | `28.26` | `157.08 MB/s` | `16.27` | `12,997` |
-| `2M` | `chat->anthropic` | `42.15` | `209.08 MB/s` | `29.05` | `29,759` |
-| `2M` | `anthropic->gemini` | `50.11` | `176.36 MB/s` | `28.98` | `31,919` |
-| `2M` | `gemini->responses` | `36.53` | `243.03 MB/s` | `26.59` | `33,908` |
-| `2M` | `responses->chat` | `49.31` | `180.02 MB/s` | `33.85` | `25,940` |
+| `1M` | `chat->anthropic` | `14.82` | `297.36 MB/s` | `11.22` | `15,959` |
+| `1M` | `anthropic->gemini` | `15.21` | `290.61 MB/s` | `11.61` | `17,974` |
+| `1M` | `gemini->responses` | `17.37` | `255.57 MB/s` | `13.82` | `17,941` |
+| `1M` | `responses->chat` | `14.58` | `304.41 MB/s` | `11.89` | `16,956` |
+| `2M` | `chat->anthropic` | `29.58` | `297.96 MB/s` | `22.42` | `31,880` |
+| `2M` | `anthropic->gemini` | `31.55` | `280.13 MB/s` | `23.19` | `35,893` |
+| `2M` | `gemini->responses` | `33.17` | `267.70 MB/s` | `27.63` | `35,851` |
+| `2M` | `responses->chat` | `28.27` | `314.00 MB/s` | `23.76` | `33,871` |
 
 ### 5.4 Long Output Streaming (`4K`, `16K`, `64K` Tokens, `-benchtime 500ms`)
 
 | Tokens | Pipeline | Latency (`ms/op`) | Throughput | Memory (`B/op`) | Allocs/op |
 |---|---|---|---|---|---|
-| `4,000` | `chat->anthropic` | `1.23` | `166.21 MB/s` | `23,762` | `4,019` |
-| `4,000` | `chat->responses` | `1.61` | `126.93 MB/s` | `361,034` | `4,183` |
-| `4,000` | `sniff` | `0.34` | `599.26 MB/s` | `80` | `1` |
-| `16,000` | `chat->anthropic` | `5.19` | `157.39 MB/s` | `88,034` | `16,019` |
-| `16,000` | `chat->responses` | `6.31` | `129.31 MB/s` | `1,462,475` | `16,192` |
-| `16,000` | `sniff` | `1.36` | `601.77 MB/s` | `80` | `1` |
-| `64,000` | `chat->anthropic` | `19.38` | `168.45 MB/s` | `344,766` | `64,019` |
-| `64,000` | `chat->responses` | `23.85` | `136.84 MB/s` | `5,835,207` | `64,201` |
-| `64,000` | `sniff` | `5.42` | `602.46 MB/s` | `80` | `1` |
+| `4,000` | `chat->anthropic` | `1.07` | `191.12 MB/s` | `2,466` | `19` |
+| `4,000` | `chat->responses` | `1.40` | `146.19 MB/s` | `339,721` | `183` |
+| `4,000` | `sniff` | `0.37` | `549.92 MB/s` | `80` | `1` |
+| `16,000` | `chat->anthropic` | `4.23` | `192.96 MB/s` | `2,652` | `19` |
+| `16,000` | `chat->responses` | `6.11` | `133.52 MB/s` | `1,377,119` | `192` |
+| `16,000` | `sniff` | `1.40` | `583.15 MB/s` | `80` | `1` |
+| `64,000` | `chat->anthropic` | `16.40` | `198.99 MB/s` | `3,429` | `19` |
+| `64,000` | `chat->responses` | `21.98` | `148.50 MB/s` | `5,492,437` | `200` |
+| `64,000` | `sniff` | `5.52` | `591.04 MB/s` | `80` | `1` |
 
 ---
 
@@ -175,24 +177,24 @@ Measured with `go test -run '^$' -bench '^Benchmark' -benchmem -benchtime 500ms`
 
 | Benchmark | Iterations | Latency (`ns/op`) | Throughput | Stream Capacity | Memory (`B/op`) | Allocs/op |
 |---|---|---|---|---|---|---|
-| `ResamplePCM16_20ms/24kTo16k_Raw` | `579,630` | `1,102` | `871.51 MB/s` | `18,156 streams/core` | `640` | `1` |
-| `ResamplePCM16_20ms/16kTo24k_Raw` | `380,480` | `1,659` | `385.87 MB/s` | `12,058 streams/core` | `1,024` | `1` |
-| `ResamplePCM16_20ms/24kTo16k_Base64` | `264,644` | `2,366` | `541.00 MB/s` | `8,453 streams/core` | `3,456` | `4` |
-| `ResamplePCM16_20ms/16kTo24k_Base64` | `208,404` | `2,934` | `291.73 MB/s` | `6,816 streams/core` | `4,288` | `4` |
-| `WSTranslator/OpenAIToGemini_AudioChunk` | `81,405` | `7,115` | `186.50 MB/s` | - | `7,089` | `28` |
-| `WSTranslator/GeminiToOpenAI_AudioChunk` | `146,796` | `3,836` | `250.28 MB/s` | - | `2,584` | `19` |
-| `WSTranslator/OpenAIToGemini_TextTurn` | `155,196` | `3,865` | `45.28 MB/s` | - | `2,136` | `35` |
-| `WSTranslator/SniffRealtimeUsage` | `727,890` | `958.0` | `137.78 MB/s` | - | `200` | `5` |
+| `ResamplePCM16_20ms/24kTo16k_Raw` | `479,988` | `1,366` | `702.66 MB/s` | `14,639 streams/core` | `640` | `1` |
+| `ResamplePCM16_20ms/16kTo24k_Raw` | `299,408` | `1,975` | `324.12 MB/s` | `10,129 streams/core` | `1,024` | `1` |
+| `ResamplePCM16_20ms/24kTo16k_Base64` | `201,175` | `2,978` | `429.87 MB/s` | `6,717 streams/core` | `3,456` | `4` |
+| `ResamplePCM16_20ms/16kTo24k_Base64` | `161,541` | `3,707` | `230.94 MB/s` | `5,396 streams/core` | `4,288` | `4` |
+| `WSTranslator/OpenAIToGemini_AudioChunk` | `86,059` | `6,853` | `193.65 MB/s` | - | `7,224` | `9` |
+| `WSTranslator/GeminiToOpenAI_AudioChunk` | `101,077` | `5,519` | `173.93 MB/s` | - | `1,944` | `3` |
+| `WSTranslator/OpenAIToGemini_TextTurn` | `113,734` | `5,201` | `33.65 MB/s` | - | `2,136` | `35` |
+| `WSTranslator/SniffRealtimeUsage` | `507,336` | `1,358` | `97.23 MB/s` | - | `200` | `5` |
 
 ---
 
 ## 7. Concurrency, Verification & Race Stress Gates
 
 - **Full-Stack Control-Plane Stress Gate (`TestStrictBenchmarkGates`, `-race`)**:
-  - `800` mixed requests across `16` concurrent workers (`50%` cached `temperature=0`, `25%` translated chat, `25%` SSE stream; `10%` primary HTTP 503 failover to priority-1 secondary) + concurrent `Gateway.Reload()` (`17` reloads) + `17` `/metrics` scrapes:
-  - **`1,798.9 req/s`** (`445ms`), `p50=7.428ms`, `p95=17.546ms`, `p99=28.476ms`, `max=36.945ms`, `0` errors, `cacheHits=400`, `primaryCalls=400`, `secondaryFailovers=40`, `spend=$0.156000`, `heapDelta=0.46MiB`, goroutines `5->2`.
+  - `800` mixed requests across `16` concurrent workers (`50%` cached `temperature=0`, `25%` translated chat, `25%` SSE stream; `10%` primary HTTP 503 failover to priority-1 secondary) + concurrent `Gateway.Reload()` (`13` reloads) + `13` `/metrics` scrapes:
+  - **`2,367.2 req/s`** (`338ms`), `p50=5.53ms`, `p95=12.348ms`, `p99=17.279ms`, `max=22.024ms`, `0` errors, `cacheHits=400`, `primaryCalls=400`, `secondaryFailovers=40`, `spend=$0.156000`, `heapDelta=0.36MiB`, goroutines `5->2`.
 - **Full Module Verification After Final Edits (`-race`)**:
-  - Root (`github.com/alex179/quadwire`): `go-build-limited test -race -cover -timeout 300s ./...` PASS (`68.469s`, **78.7%** statement coverage).
-  - Realtime submodule (`github.com/alex179/quadwire/realtime`): `go-build-limited test -race -cover -count=1 ./...` PASS (`1.043s`, **72.2%** statement coverage).
-  - Consumer smoke (`consumer/`): `go-build-limited test -count=1 ./...` PASS (`0.007s`).
+  - Root (`github.com/alex179/quadwire`): `go-build-limited test -race -cover -timeout 300s ./...` PASS (`73.204s`, **90.0%** statement coverage).
+  - Realtime submodule (`github.com/alex179/quadwire/realtime`): `go-build-limited test -race -cover -count=1 ./...` PASS (`1.030s`, **92.4%** statement coverage).
+  - Consumer smoke (`consumer/`): `go-build-limited test -count=1 ./...` PASS (`0.003s`).
   - Standalone CLI (`cmd/quadwire-gw`): `go-build-limited build` PASS (`0` external root dependencies).

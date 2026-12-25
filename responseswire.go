@@ -27,19 +27,6 @@ type rContentPart struct {
 	VideoURL   json.RawMessage `json:"video_url,omitempty"`
 }
 
-type rParseTool struct {
-	Type        string          `json:"type"`
-	Name        string          `json:"name,omitempty"`
-	Description string          `json:"description,omitempty"`
-	Parameters  json.RawMessage `json:"parameters,omitempty"`
-	Raw         json.RawMessage `json:"-"`
-}
-
-func (t *rParseTool) UnmarshalJSON(data []byte) error {
-	type alias rParseTool
-	return unmarshalKeepRaw(data, &t.Raw, (*alias)(t))
-}
-
 type rItem struct {
 	Type             string          `json:"type"`
 	Role             string          `json:"role,omitempty"`
@@ -57,150 +44,6 @@ type rReasoningCfg struct {
 	Summary string `json:"summary,omitempty"`
 }
 
-// Single-pass parse structs used by parseResponses to avoid intermediate json.RawMessage copies.
-type rParseContent struct {
-	text  string
-	parts []Part
-	isArr bool
-}
-
-func (c *rParseContent) UnmarshalJSON(data []byte) error {
-	switch firstNonSpace(data) {
-	case '"':
-		return json.Unmarshal(data, &c.text)
-	case '[':
-		c.isArr = true
-		var parts []rContentPart
-		if err := json.Unmarshal(data, &parts); err != nil {
-			return err
-		}
-		c.parts = make([]Part, 0, len(parts))
-		var sb strings.Builder
-		for _, p := range parts {
-			switch p.Type {
-			case "input_text", "output_text", "text":
-				if p.Text != "" {
-					sb.WriteString(p.Text)
-					c.parts = append(c.parts, Part{Kind: KText, Text: p.Text})
-				}
-			case "input_image":
-				var imgURL string
-				if json.Unmarshal(p.ImageURL, &imgURL) != nil {
-					var obj struct {
-						URL string `json:"url"`
-					}
-					if json.Unmarshal(p.ImageURL, &obj) == nil {
-						imgURL = obj.URL
-					}
-				}
-				if imgURL != "" {
-					c.parts = append(c.parts, Part{Kind: KImage, Image: parseImageURL(imgURL, p.Detail)})
-				}
-			case "input_file":
-				if mp := parseMediaRef("document", "application/pdf", p.FileData, p.FileURL, p.FileID, p.Filename, nil); mp != nil {
-					c.parts = append(c.parts, Part{Kind: KMedia, Media: mp})
-				}
-			case "input_audio":
-				if p.InputAudio != nil && p.InputAudio.Data != "" {
-					fmtName := strings.TrimSpace(p.InputAudio.Format)
-					if fmtName == "" {
-						fmtName = "wav"
-					}
-					c.parts = append(c.parts, Part{Kind: KMedia, Media: &MediaPart{MediaType: "audio", MimeType: "audio/" + fmtName, Data: p.InputAudio.Data}})
-				}
-			case "video_url", "input_video":
-				var vu cwVideoURL
-				if json.Unmarshal(p.VideoURL, &vu) != nil {
-					_ = json.Unmarshal(p.VideoURL, &vu.URL)
-				}
-				if mp := parseMediaRef("video", "video/mp4", vu.URL, vu.URL, "", "", vu.FPS); mp != nil {
-					c.parts = append(c.parts, Part{Kind: KMedia, Media: mp})
-				}
-			}
-		}
-		c.text = sb.String()
-	}
-	return nil
-}
-
-type rParseItem struct {
-	Type             string         `json:"type"`
-	Role             string         `json:"role,omitempty"`
-	Content          rParseContent  `json:"content,omitempty"`
-	CallID           string         `json:"call_id,omitempty"`
-	Name             string         `json:"name,omitempty"`
-	Arguments        string         `json:"arguments,omitempty"`
-	Output           string         `json:"output,omitempty"`
-	EncryptedContent string         `json:"encrypted_content,omitempty"`
-	Summary          []rSummaryPart `json:"summary,omitempty"`
-}
-
-type rParseInput struct {
-	text  string
-	items []rParseItem
-	isArr bool
-}
-
-func (in *rParseInput) UnmarshalJSON(data []byte) error {
-	switch firstNonSpace(data) {
-	case '"':
-		return json.Unmarshal(data, &in.text)
-	case '[':
-		in.isArr = true
-		return json.Unmarshal(data, &in.items)
-	}
-	return nil
-}
-
-type rConversation string
-
-func (c *rConversation) UnmarshalJSON(data []byte) error {
-	switch firstNonSpace(data) {
-	case '"':
-		return json.Unmarshal(data, (*string)(c))
-	case '{':
-		var obj struct {
-			ID string `json:"id"`
-		}
-		if err := json.Unmarshal(data, &obj); err != nil {
-			return err
-		}
-		*c = rConversation(obj.ID)
-	}
-	return nil
-}
-
-type rParseReq struct {
-	Model             string          `json:"model"`
-	Instructions      string          `json:"instructions,omitempty"`
-	ParallelToolCalls *bool           `json:"parallel_tool_calls,omitempty"`
-	Truncation        string          `json:"truncation,omitempty"`
-	Temperature       *float64        `json:"temperature,omitempty"`
-	TopP              *float64        `json:"top_p,omitempty"`
-	Metadata          json.RawMessage `json:"metadata,omitempty"`
-	Reasoning         *rReasoningCfg  `json:"reasoning,omitempty"`
-	Text              *struct {
-		Format    json.RawMessage `json:"format,omitempty"`
-		Verbosity string          `json:"verbosity,omitempty"`
-	} `json:"text,omitempty"`
-	Input              rParseInput     `json:"input"`
-	Tools              []rParseTool    `json:"tools,omitempty"`
-	ToolChoice         any             `json:"tool_choice,omitempty"`
-	MaxOutputTokens    *int            `json:"max_output_tokens,omitempty"`
-	PreviousResponseID string          `json:"previous_response_id,omitempty"`
-	Store              *bool           `json:"store,omitempty"`
-	Background         *bool           `json:"background,omitempty"`
-	Conversation       rConversation   `json:"conversation,omitempty"`
-	Include            []string        `json:"include,omitempty"`
-	MaxToolCalls       *int            `json:"max_tool_calls,omitempty"`
-	Prompt             json.RawMessage `json:"prompt,omitempty"`
-	ServiceTier        string          `json:"service_tier,omitempty"`
-	PromptCacheKey     string          `json:"prompt_cache_key,omitempty"`
-	TopLogprobs        *int            `json:"top_logprobs,omitempty"`
-	User               string          `json:"user,omitempty"`
-	Stream             bool            `json:"stream,omitempty"`
-}
-
 type rUsageDetails struct {
 	CachedTokens int `json:"cached_tokens,omitempty"`
 }
@@ -216,115 +59,434 @@ type rUsage struct {
 	OutputTokensDetails *rOutUsageDetails `json:"output_tokens_details,omitempty"`
 }
 
-func parseResponsesUsage(u *rUsage) Usage {
-	out := Usage{
-		Prompt:     u.InputTokens,
-		Completion: u.OutputTokens,
-		Protocol:   PResponses,
-		Counted:    true,
+func parseResponsesContentCur(c *jsonCur) (text string, parts []Part, isArr bool) {
+	if c.consumeNull() {
+		return "", nil, false
 	}
-	if u.InputTokensDetails != nil {
-		out.CachedRead = u.InputTokensDetails.CachedTokens
+	switch c.peek() {
+	case '"':
+		return c.s(), nil, false
+	case '[':
+		pf, pe, pok := c.enterArr()
+		if !pok || pe {
+			return "", nil, pok
+		}
+		var sb strings.Builder
+		for c.elem(&pf) {
+			if c.consumeNull() {
+				continue
+			}
+			ef, ee, eok := c.enterObj()
+			if !eok || ee {
+				continue
+			}
+			var ptype, ptext, pdetail, pfData, pfURL, pfID, pfName, paData, paFmt, imgURL, vURL string
+			var vFPS *int
+			for pk, pmore := c.key(&ef); pmore; pk, pmore = c.key(&ef) {
+				switch string(pk) {
+				case "type":
+					ptype = c.s()
+				case "text":
+					ptext = c.s()
+				case "detail":
+					pdetail = c.s()
+				case "image_url":
+					if !c.consumeNull() {
+						switch c.peek() {
+						case '"':
+							imgURL = c.s()
+						case '{':
+							imf, ime, imok := c.enterObj()
+							if imok && !ime {
+								for ik, imore := c.key(&imf); imore; ik, imore = c.key(&imf) {
+									if string(ik) == "url" {
+										imgURL = c.s()
+									} else {
+										c.skip()
+									}
+								}
+							}
+						default:
+							c.skip()
+						}
+					}
+				case "file_data":
+					pfData = c.s()
+				case "file_url":
+					pfURL = c.s()
+				case "file_id":
+					pfID = c.s()
+				case "filename":
+					pfName = c.s()
+				case "input_audio":
+					if !c.consumeNull() {
+						af, ae, aok := c.enterObj()
+						if aok && !ae {
+							for ak, amore := c.key(&af); amore; ak, amore = c.key(&af) {
+								switch string(ak) {
+								case "data":
+									paData = c.s()
+								case "format":
+									paFmt = c.s()
+								default:
+									c.skip()
+								}
+							}
+						}
+					}
+				case "video_url":
+					if !c.consumeNull() {
+						switch c.peek() {
+						case '"':
+							vURL = c.s()
+						case '{':
+							vf, ve, vok := c.enterObj()
+							if vok && !ve {
+								for vk, vmore := c.key(&vf); vmore; vk, vmore = c.key(&vf) {
+									switch string(vk) {
+									case "url":
+										vURL = c.s()
+									case "fps":
+										vFPS = c.readIntPtr()
+									default:
+										c.skip()
+									}
+								}
+							}
+						default:
+							c.skip()
+						}
+					}
+				default:
+					c.skip()
+				}
+			}
+			switch ptype {
+			case "input_text", "output_text", "text":
+				if ptext != "" {
+					sb.WriteString(ptext)
+					parts = append(parts, Part{Kind: KText, Text: ptext})
+				}
+			case "input_image":
+				if imgURL != "" {
+					parts = append(parts, Part{Kind: KImage, Image: parseImageURL(imgURL, pdetail)})
+				}
+			case "input_file":
+				if mp := parseMediaRef("document", "application/pdf", pfData, pfURL, pfID, pfName, nil); mp != nil {
+					parts = append(parts, Part{Kind: KMedia, Media: mp})
+				}
+			case "input_audio":
+				if paData != "" {
+					fmtName := strings.TrimSpace(paFmt)
+					if fmtName == "" {
+						fmtName = "wav"
+					}
+					parts = append(parts, Part{Kind: KMedia, Media: &MediaPart{MediaType: "audio", MimeType: "audio/" + fmtName, Data: paData}})
+				}
+			case "video_url", "input_video":
+				if mp := parseMediaRef("video", "video/mp4", vURL, vURL, "", "", vFPS); mp != nil {
+					parts = append(parts, Part{Kind: KMedia, Media: mp})
+				}
+			}
+		}
+		return sb.String(), parts, true
 	}
-	if u.OutputTokensDetails != nil {
-		out.Reasoning = u.OutputTokensDetails.ReasoningTokens
-	}
-	return out
+	c.err = true
+	return "", nil, false
 }
 
 func parseResponses(body []byte) (*Request, error) {
-	var r rParseReq
-	if err := json.Unmarshal(body, &r); err != nil {
-		return nil, err
+	c := jsonCur{b: body}
+	f, empty, ok := c.enterObj()
+	if !ok {
+		return nil, errInvalidJSON
 	}
-	req := &Request{
-		Model:              r.Model,
-		Stream:             r.Stream,
-		ParallelToolCalls:  r.ParallelToolCalls,
-		Truncation:         r.Truncation,
-		Temperature:        r.Temperature,
-		TopP:               r.TopP,
-		Metadata:           r.Metadata,
-		ToolChoice:         r.ToolChoice,
-		PreviousResponseID: r.PreviousResponseID,
-		Store:              r.Store,
-		Background:         r.Background,
-		Conversation:       string(r.Conversation),
-		Include:            r.Include,
-		MaxToolCalls:       r.MaxToolCalls,
-		PromptTemplate:     r.Prompt,
-		ServiceTier:        r.ServiceTier,
-		CacheKey:           r.PromptCacheKey,
-		TopLogprobs:        r.TopLogprobs,
-		User:               r.User,
-	}
-	if r.Reasoning != nil {
-		req.Reasoning = r.Reasoning.Effort
-		req.ReasoningSummary = r.Reasoning.Summary
-	}
-	if r.Text != nil {
-		req.OutputFormat = r.Text.Format
-		req.TextVerbosity = r.Text.Verbosity
-	}
-	if r.Instructions != "" {
-		req.System = append(req.System, Part{Kind: KText, Text: r.Instructions})
-	}
-	if r.MaxOutputTokens != nil {
-		req.MaxTokens = *r.MaxOutputTokens
-	}
-	if len(r.Tools) > 0 {
-		req.Tools = make([]Tool, 0, len(r.Tools))
-		for _, t := range r.Tools {
-			if t.Type == "function" {
-				req.Tools = append(req.Tools, Tool{Type: "function", Name: t.Name, Description: t.Description, Schema: t.Parameters, Vendor: PResponses, Raw: t.Raw})
-			} else if t.Type != "" {
-				req.Tools = append(req.Tools, Tool{Type: normBuiltinToolType(t.Type), Name: t.Name, Vendor: PResponses, Raw: t.Raw})
-			}
-		}
-	}
-	if !r.Input.isArr {
-		if r.Input.text != "" {
-			req.Messages = append(req.Messages, Message{Role: "user", Parts: []Part{{Kind: KText, Text: r.Input.text}}})
-		}
-		return req, nil
-	}
-	req.Messages = make([]Message, 0, len(r.Input.items))
-	for _, it := range r.Input.items {
-		switch it.Type {
-		case "message":
-			role := "user"
-			if it.Role != "" {
-				role = it.Role
-			}
-			if role == "system" || role == "developer" {
-				if it.Content.text != "" {
-					req.System = append(req.System, Part{Kind: KText, Text: it.Content.text})
+	req := &Request{}
+	var instructions string
+	if !empty {
+		for k, more := c.key(&f); more; k, more = c.key(&f) {
+			switch string(k) {
+			case "model":
+				req.Model = c.s()
+			case "instructions":
+				instructions = c.s()
+			case "parallel_tool_calls":
+				req.ParallelToolCalls = c.readBoolPtr()
+			case "truncation":
+				req.Truncation = c.s()
+			case "temperature":
+				req.Temperature = c.readFloatPtr()
+			case "top_p":
+				req.TopP = c.readFloatPtr()
+			case "metadata":
+				req.Metadata = c.raw()
+			case "reasoning":
+				if !c.consumeNull() {
+					rf, re, rok := c.enterObj()
+					if rok && !re {
+						for rk, rmore := c.key(&rf); rmore; rk, rmore = c.key(&rf) {
+							switch string(rk) {
+							case "effort":
+								req.Reasoning = c.s()
+							case "summary":
+								req.ReasoningSummary = c.s()
+							default:
+								c.skip()
+							}
+						}
+					}
 				}
-				continue
-			}
-			var parts []Part
-			if it.Content.isArr {
-				parts = it.Content.parts
-			} else if it.Content.text != "" {
-				parts = []Part{{Kind: KText, Text: it.Content.text}}
-			}
-			req.Messages = append(req.Messages, Message{Role: role, Parts: parts})
-		case "function_call":
-			req.Messages = append(req.Messages, Message{Role: "assistant", Parts: []Part{{Kind: KToolCall, Call: ToolCall{ID: it.CallID, Name: it.Name, Arguments: it.Arguments}}}})
-		case "function_call_output":
-			req.Messages = append(req.Messages, Message{Role: "tool", Parts: []Part{{Kind: KToolResult, Result: ToolResult{ID: it.CallID, Content: it.Output}}}})
-		case "reasoning":
-			var sb strings.Builder
-			for i, sp := range it.Summary {
-				if i > 0 {
-					sb.WriteByte('\n')
+			case "text":
+				if !c.consumeNull() {
+					tf, te, tok := c.enterObj()
+					if tok && !te {
+						for tk, tmore := c.key(&tf); tmore; tk, tmore = c.key(&tf) {
+							switch string(tk) {
+							case "format":
+								req.OutputFormat = c.raw()
+							case "verbosity":
+								req.TextVerbosity = c.s()
+							default:
+								c.skip()
+							}
+						}
+					}
 				}
-				sb.WriteString(sp.Text)
+			case "tools":
+				parseResponsesTools(&c, req)
+			case "tool_choice":
+				if !c.consumeNull() {
+					if c.peek() == '"' {
+						req.ToolChoice = c.s()
+					} else if t := c.valSlice(); len(t) > 0 {
+						var tc any
+						if json.Unmarshal(t, &tc) == nil {
+							req.ToolChoice = tc
+						}
+					}
+				}
+			case "max_output_tokens":
+				if mt, ok2 := c.readInt(); ok2 {
+					req.MaxTokens = mt
+				}
+			case "previous_response_id":
+				req.PreviousResponseID = c.s()
+			case "store":
+				req.Store = c.readBoolPtr()
+			case "background":
+				req.Background = c.readBoolPtr()
+			case "conversation":
+				if !c.consumeNull() {
+					switch c.peek() {
+					case '"':
+						req.Conversation = c.s()
+					case '{':
+						cf, ce, cok := c.enterObj()
+						if cok && !ce {
+							for ck, cmore := c.key(&cf); cmore; ck, cmore = c.key(&cf) {
+								if string(ck) == "id" {
+									req.Conversation = c.s()
+								} else {
+									c.skip()
+								}
+							}
+						}
+					default:
+						c.skip()
+					}
+				}
+			case "include":
+				req.Include = c.strArr()
+			case "max_tool_calls":
+				req.MaxToolCalls = c.readIntPtr()
+			case "prompt":
+				req.PromptTemplate = c.raw()
+			case "service_tier":
+				req.ServiceTier = c.s()
+			case "prompt_cache_key":
+				req.CacheKey = c.s()
+			case "top_logprobs":
+				req.TopLogprobs = c.readIntPtr()
+			case "user":
+				req.User = c.s()
+			case "stream":
+				req.Stream, _ = c.readBool()
+			case "input":
+				parseResponsesInput(&c, req)
+			default:
+				c.skip()
 			}
-			req.Messages = append(req.Messages, Message{Role: "assistant", Parts: []Part{{Kind: KThinking, Text: sb.String(), EncryptedContent: it.EncryptedContent, SignedBy: PResponses}}})
 		}
+	}
+	if !c.eof() {
+		return nil, errInvalidJSON
+	}
+	if instructions != "" {
+		req.System = append([]Part{{Kind: KText, Text: instructions}}, req.System...)
 	}
 	return req, nil
+}
+
+func parseResponsesTools(c *jsonCur, req *Request) {
+	if c.consumeNull() {
+		return
+	}
+	tf, te, tok := c.enterArr()
+	if !tok || te {
+		return
+	}
+	for c.elem(&tf) {
+		if c.consumeNull() {
+			continue
+		}
+		c.skipWS()
+		evStart := c.i
+		ef, ee, eok := c.enterObj()
+		if !eok {
+			return
+		}
+		var tt, name, desc string
+		var params json.RawMessage
+		if !ee {
+			for tk, tmore := c.key(&ef); tmore; tk, tmore = c.key(&ef) {
+				switch string(tk) {
+				case "type":
+					tt = c.s()
+				case "name":
+					name = c.s()
+				case "description":
+					desc = c.s()
+				case "parameters":
+					params = c.raw()
+				default:
+					c.skip()
+				}
+			}
+		}
+		if c.err {
+			return
+		}
+		raw := append([]byte(nil), c.b[evStart:c.i]...)
+		if tt == "function" {
+			req.Tools = append(req.Tools, Tool{Type: "function", Name: name, Description: desc, Schema: params, Vendor: PResponses, Raw: raw})
+		} else if tt != "" {
+			req.Tools = append(req.Tools, Tool{Type: normBuiltinToolType(tt), Name: name, Vendor: PResponses, Raw: raw})
+		}
+	}
+}
+
+func parseResponsesInput(c *jsonCur, req *Request) {
+	if c.consumeNull() {
+		return
+	}
+	switch c.peek() {
+	case '"':
+		if s := c.s(); s != "" {
+			req.Messages = append(req.Messages, Message{Role: "user", Parts: []Part{{Kind: KText, Text: s}}})
+		}
+	case '[':
+		inf, ine, inok := c.enterArr()
+		if !inok || ine {
+			return
+		}
+		if len(req.Messages) == 0 && len(c.b) > 4096 {
+			req.Messages = make([]Message, 0, len(c.b)/512+8)
+		}
+		for c.elem(&inf) {
+			if c.consumeNull() {
+				continue
+			}
+			ef, ee, eok := c.enterObj()
+			if !eok || ee {
+				continue
+			}
+			var itType, role, callID, name, args, output, encContent, cText, sumText string
+			var cParts []Part
+			var cIsArr bool
+			for ik, imore := c.key(&ef); imore; ik, imore = c.key(&ef) {
+				switch string(ik) {
+				case "type":
+					itType = c.s()
+				case "role":
+					role = c.s()
+				case "call_id":
+					callID = c.s()
+				case "name":
+					name = c.s()
+				case "arguments":
+					args = c.s()
+				case "output":
+					output = c.s()
+				case "encrypted_content":
+					encContent = c.s()
+				case "summary":
+					if !c.consumeNull() {
+						sf, se, sok := c.enterArr()
+						if sok && !se {
+							var sb strings.Builder
+							firstSum := true
+							for c.elem(&sf) {
+								if c.consumeNull() {
+									continue
+								}
+								spf, spe, spok := c.enterObj()
+								var sTxt string
+								if spok && !spe {
+									for sk, smore := c.key(&spf); smore; sk, smore = c.key(&spf) {
+										if string(sk) == "text" {
+											sTxt = c.s()
+										} else {
+											c.skip()
+										}
+									}
+								}
+								if !firstSum {
+									sb.WriteByte('\n')
+								}
+								firstSum = false
+								sb.WriteString(sTxt)
+							}
+							sumText = sb.String()
+						}
+					}
+				case "content":
+					cText, cParts, cIsArr = parseResponsesContentCur(c)
+				default:
+					c.skip()
+				}
+			}
+			if c.err {
+				return
+			}
+			switch itType {
+			case "message":
+				if role == "" {
+					role = "user"
+				}
+				if role == "system" || role == "developer" {
+					if cText != "" {
+						req.System = append(req.System, Part{Kind: KText, Text: cText})
+					}
+					continue
+				}
+				var parts []Part
+				if cIsArr {
+					parts = cParts
+				} else if cText != "" {
+					parts = []Part{{Kind: KText, Text: cText}}
+				}
+				req.Messages = append(req.Messages, Message{Role: role, Parts: parts})
+			case "function_call":
+				req.Messages = append(req.Messages, Message{Role: "assistant", Parts: []Part{{Kind: KToolCall, Call: ToolCall{ID: callID, Name: name, Arguments: args}}}})
+			case "function_call_output":
+				req.Messages = append(req.Messages, Message{Role: "tool", Parts: []Part{{Kind: KToolResult, Result: ToolResult{ID: callID, Content: output}}}})
+			case "reasoning":
+				req.Messages = append(req.Messages, Message{Role: "assistant", Parts: []Part{{Kind: KThinking, Text: sumText, EncryptedContent: encContent, SignedBy: PResponses}}})
+			}
+		}
+	default:
+		c.err = true
+	}
 }
 
 func appendResponsesCallOutput(j *jb, p Part) {
@@ -605,16 +767,20 @@ func parseResponsesUsageRaw(val []byte) Usage {
 }
 
 type responsesStreamDecoder struct {
-	ds     []Delta
-	toolAt map[int]ToolCall
+	ds      []Delta
+	toolAt  map[int]ToolCall
+	rawMode bool
 }
 
 func newResponsesStreamDecoder() streamDecoder {
 	return &responsesStreamDecoder{toolAt: map[int]ToolCall{}}
 }
 
+func (d *responsesStreamDecoder) setRawMode(v bool) { d.rawMode = v }
+
 func (d *responsesStreamDecoder) Feed(_ string, data []byte) ([]Delta, error) {
 	var deltaStr string
+	var deltaRaw []byte
 	var outIdx int
 	var evTypeRaw, itemVal, respVal []byte
 	ok := jsonForEachField(data, func(k, v []byte) bool {
@@ -624,15 +790,15 @@ func (d *responsesStreamDecoder) Feed(_ string, data []byte) ([]Delta, error) {
 		case "output_index":
 			outIdx, _ = jsonParseInt(v)
 		case "delta":
-			deltaStr, _ = jsonDecodeString(v)
+			if d.rawMode {
+				deltaRaw, _ = jsonScanStringLiteral(v)
+			} else {
+				deltaStr, _ = jsonDecodeString(v)
+			}
 		case "item":
-			if !bytes.Equal(jsonTrimWS(v), []byte("null")) {
-				itemVal = v
-			}
+			itemVal = jsonNullTrim(v)
 		case "response":
-			if !bytes.Equal(jsonTrimWS(v), []byte("null")) {
-				respVal = v
-			}
+			respVal = jsonNullTrim(v)
 		}
 		return true
 	})
@@ -662,9 +828,9 @@ func (d *responsesStreamDecoder) Feed(_ string, data []byte) ([]Delta, error) {
 			}
 		}
 	case "response.output_text.delta", "response.refusal.delta":
-		d.ds = append(d.ds, Delta{Kind: KText, Text: deltaStr})
+		d.ds = append(d.ds, Delta{Kind: KText, Text: deltaStr, rawJSON: deltaRaw})
 	case "response.reasoning_summary_text.delta", "response.reasoning_text.delta":
-		d.ds = append(d.ds, Delta{Kind: KThinking, Text: deltaStr})
+		d.ds = append(d.ds, Delta{Kind: KThinking, Text: deltaStr, rawJSON: deltaRaw})
 	case "response.output_text.annotation.added":
 		d.ds = append(d.ds, Delta{Kind: KServerBlock, SignedBy: PResponses, ServerType: "annotation", ServerRaw: append([]byte(nil), data...)})
 	case "response.web_search_call.completed", "response.code_interpreter_call.completed",
@@ -672,7 +838,7 @@ func (d *responsesStreamDecoder) Feed(_ string, data []byte) ([]Delta, error) {
 		d.ds = append(d.ds, Delta{Kind: KServerBlock, SignedBy: PResponses, ServerType: string(evTypeRaw), ServerRaw: append([]byte(nil), data...)})
 	case "response.function_call_arguments.delta":
 		tc := d.toolAt[outIdx]
-		d.ds = append(d.ds, Delta{Kind: KToolCall, ToolIndex: outIdx, ToolID: tc.ID, ToolName: tc.Name, ArgsDelta: deltaStr})
+		d.ds = append(d.ds, Delta{Kind: KToolCall, ToolIndex: outIdx, ToolID: tc.ID, ToolName: tc.Name, ArgsDelta: deltaStr, rawJSON: deltaRaw})
 	case "response.completed", "response.incomplete":
 		finish := "stop"
 		if string(evTypeRaw) == "response.incomplete" {
@@ -713,6 +879,7 @@ type rOpenTool struct {
 
 type responsesStreamEncoder struct {
 	buf            bytes.Buffer
+	scratch        []byte
 	seq            int
 	created        bool
 	nextOutIdx     int
@@ -749,7 +916,7 @@ func (e *responsesStreamEncoder) writeEvent(name string, fields map[string]any) 
 	return nil
 }
 
-func (e *responsesStreamEncoder) writeDeltaSSE(evName, extraKey string, outIdx int, delta string) {
+func (e *responsesStreamEncoder) writeDeltaSSE(evName, extraKey string, outIdx int, rawJSON []byte, delta string) {
 	var numBuf [32]byte
 	e.buf.WriteString("event: ")
 	e.buf.WriteString(evName)
@@ -765,7 +932,7 @@ func (e *responsesStreamEncoder) writeDeltaSSE(evName, extraKey string, outIdx i
 		e.buf.WriteString("\":0")
 	}
 	e.buf.WriteString(",\"delta\":")
-	writeJSONString(&e.buf, delta)
+	writeDeltaJSONString(&e.buf, rawJSON, delta)
 	e.buf.WriteString("}\n\n")
 	e.seq++
 }
@@ -903,12 +1070,12 @@ func (e *responsesStreamEncoder) Encode(d Delta) ([]byte, error) {
 				ot.name = d.ToolName
 			}
 		}
-		if d.ArgsDelta != "" {
-			ot.args.WriteString(d.ArgsDelta)
-			e.writeDeltaSSE("response.function_call_arguments.delta", "", ot.outIdx, d.ArgsDelta)
+		if d.ArgsDelta != "" || len(d.rawJSON) > 2 {
+			appendRawJSONContent(&ot.args, &e.scratch, d.rawJSON, d.ArgsDelta)
+			e.writeDeltaSSE("response.function_call_arguments.delta", "", ot.outIdx, d.rawJSON, d.ArgsDelta)
 		}
 	case d.Kind == KThinking:
-		if d.Text == "" && d.SignatureDelta != "" {
+		if d.Text == "" && len(d.rawJSON) <= 2 && d.SignatureDelta != "" {
 			return nil, nil
 		}
 		if err := e.ensureCreated(); err != nil {
@@ -928,8 +1095,8 @@ func (e *responsesStreamEncoder) Encode(d Delta) ([]byte, error) {
 				return nil, err
 			}
 		}
-		e.itemBuf.WriteString(d.Text)
-		e.writeDeltaSSE("response.reasoning_summary_text.delta", "summary_index", e.activeOutIdx, d.Text)
+		appendRawJSONContent(&e.itemBuf, &e.scratch, d.rawJSON, d.Text)
+		e.writeDeltaSSE("response.reasoning_summary_text.delta", "summary_index", e.activeOutIdx, d.rawJSON, d.Text)
 	default: // KText
 		if err := e.ensureCreated(); err != nil {
 			return nil, err
@@ -955,8 +1122,8 @@ func (e *responsesStreamEncoder) Encode(d Delta) ([]byte, error) {
 				return nil, err
 			}
 		}
-		e.itemBuf.WriteString(d.Text)
-		e.writeDeltaSSE("response.output_text.delta", "content_index", e.activeOutIdx, d.Text)
+		appendRawJSONContent(&e.itemBuf, &e.scratch, d.rawJSON, d.Text)
+		e.writeDeltaSSE("response.output_text.delta", "content_index", e.activeOutIdx, d.rawJSON, d.Text)
 	}
 	return e.buf.Bytes(), nil
 }
@@ -1006,64 +1173,203 @@ func (e *responsesStreamEncoder) Flush() ([]byte, error) {
 }
 
 func decodeResponsesWhole(body []byte) (*Resp, error) {
-	var obj struct {
-		Output []rItem `json:"output"`
-		Usage  *rUsage `json:"usage"`
-		Status string  `json:"status"`
+	c := jsonCur{b: body}
+	f, empty, ok := c.enterObj()
+	if !ok {
+		return nil, errInvalidJSON
 	}
-	if err := json.Unmarshal(body, &obj); err != nil {
-		return nil, err
-	}
-	resp := &Resp{Finish: normFinish(obj.Status)}
+	resp := &Resp{}
 	var textBuf, thinkBuf strings.Builder
-	for _, it := range obj.Output {
-		switch it.Type {
-		case "message":
-			textBuf.WriteString(cwContentText(it.Content))
-			var parts []struct {
-				Type        string          `json:"type"`
-				Refusal     string          `json:"refusal,omitempty"`
-				Text        string          `json:"text,omitempty"`
-				Annotations json.RawMessage `json:"annotations,omitempty"`
-			}
-			if json.Unmarshal(it.Content, &parts) == nil {
-				for _, p := range parts {
-					if p.Type == "refusal" {
-						if p.Refusal != "" {
-							resp.Refusal += p.Refusal
-						} else {
-							resp.Refusal += p.Text
+	if !empty {
+		for k, more := c.key(&f); more; k, more = c.key(&f) {
+			switch string(k) {
+			case "status":
+				resp.Finish = normFinish(c.s())
+			case "usage":
+				if !c.consumeNull() {
+					uf, ue, uok := c.enterObj()
+					u := Usage{Protocol: PResponses, Counted: true}
+					if uok && !ue {
+						for uk, umore := c.key(&uf); umore; uk, umore = c.key(&uf) {
+							switch string(uk) {
+							case "input_tokens":
+								if n, ok2 := c.readInt(); ok2 {
+									u.Prompt = n
+								}
+							case "output_tokens":
+								if n, ok2 := c.readInt(); ok2 {
+									u.Completion = n
+								}
+							case "input_tokens_details":
+								if !c.consumeNull() {
+									df, de, dok := c.enterObj()
+									if dok && !de {
+										for dk, dmore := c.key(&df); dmore; dk, dmore = c.key(&df) {
+											if string(dk) == "cached_tokens" {
+												if n, ok2 := c.readInt(); ok2 {
+													u.CachedRead = n
+												}
+											} else {
+												c.skip()
+											}
+										}
+									}
+								}
+							case "output_tokens_details":
+								if !c.consumeNull() {
+									df, de, dok := c.enterObj()
+									if dok && !de {
+										for dk, dmore := c.key(&df); dmore; dk, dmore = c.key(&df) {
+											if string(dk) == "reasoning_tokens" {
+												if n, ok2 := c.readInt(); ok2 {
+													u.Reasoning = n
+												}
+											} else {
+												c.skip()
+											}
+										}
+									}
+								}
+							default:
+								c.skip()
+							}
 						}
 					}
-					if len(p.Annotations) > 0 && string(p.Annotations) != "[]" {
-						resp.Annotations = p.Annotations
+					resp.Usage = u
+				}
+			case "output":
+				if !c.consumeNull() {
+					of, oe, ook := c.enterArr()
+					if ook && !oe {
+						for c.elem(&of) {
+							if c.consumeNull() {
+								continue
+							}
+							c.skipWS()
+							ovStart := c.i
+							ef, ee, eok := c.enterObj()
+							if !eok || ee {
+								continue
+							}
+							var itType, callID, name, args string
+							for ik, imore := c.key(&ef); imore; ik, imore = c.key(&ef) {
+								switch string(ik) {
+								case "type":
+									itType = c.s()
+								case "call_id":
+									callID = c.s()
+								case "name":
+									name = c.s()
+								case "arguments":
+									args = c.s()
+								case "content":
+									if !c.consumeNull() {
+										switch c.peek() {
+										case '"':
+											textBuf.WriteString(c.s())
+										case '[':
+											pf, pe, pok := c.enterArr()
+											if pok && !pe {
+												for c.elem(&pf) {
+													if c.consumeNull() {
+														continue
+													}
+													ptf, pte, ptok := c.enterObj()
+													if !ptok || pte {
+														continue
+													}
+													var ptype, ptext, prefusal string
+													var pann []byte
+													for pk, pmore := c.key(&ptf); pmore; pk, pmore = c.key(&ptf) {
+														switch string(pk) {
+														case "type":
+															ptype = c.s()
+														case "text":
+															ptext = c.s()
+														case "refusal":
+															prefusal = c.s()
+														case "annotations":
+															pann = c.raw()
+														default:
+															c.skip()
+														}
+													}
+													switch ptype {
+													case "text", "input_text", "output_text":
+														textBuf.WriteString(ptext)
+													case "refusal":
+														if prefusal != "" {
+															resp.Refusal += prefusal
+														} else {
+															resp.Refusal += ptext
+														}
+													}
+													if len(pann) > 0 && string(pann) != "[]" {
+														resp.Annotations = pann
+													}
+												}
+											}
+										default:
+											c.skip()
+										}
+									}
+								case "summary":
+									if !c.consumeNull() {
+										sf, se, sok := c.enterArr()
+										if sok && !se {
+											for c.elem(&sf) {
+												if c.consumeNull() {
+													continue
+												}
+												spf, spe, spok := c.enterObj()
+												if spok && !spe {
+													for sk, smore := c.key(&spf); smore; sk, smore = c.key(&spf) {
+														if string(sk) == "text" {
+															st := c.s()
+															if thinkBuf.Len() > 0 && st != "" {
+																thinkBuf.WriteByte('\n')
+															}
+															thinkBuf.WriteString(st)
+														} else {
+															c.skip()
+														}
+													}
+												}
+											}
+										}
+									}
+								default:
+									c.skip()
+								}
+							}
+							if c.err {
+								break
+							}
+							switch itType {
+							case "function_call":
+								resp.Calls = append(resp.Calls, ToolCall{ID: callID, Name: name, Arguments: args})
+							case "web_search_call", "code_interpreter_call", "mcp_call", "image_generation_call":
+								raw := append([]byte(nil), c.b[ovStart:c.i]...)
+								resp.ServerBlocks = append(resp.ServerBlocks, Part{
+									Kind:       KServerBlock,
+									Sealed:     true,
+									SealedBy:   PResponses,
+									ServerType: itType,
+									ServerRaw:  raw,
+								})
+							}
+						}
 					}
 				}
+			default:
+				c.skip()
 			}
-		case "reasoning":
-			for _, sp := range it.Summary {
-				if thinkBuf.Len() > 0 && sp.Text != "" {
-					thinkBuf.WriteByte('\n')
-				}
-				thinkBuf.WriteString(sp.Text)
-			}
-		case "function_call":
-			resp.Calls = append(resp.Calls, ToolCall{ID: it.CallID, Name: it.Name, Arguments: it.Arguments})
-		case "web_search_call", "code_interpreter_call", "mcp_call", "image_generation_call":
-			raw, _ := json.Marshal(it)
-			resp.ServerBlocks = append(resp.ServerBlocks, Part{
-				Kind:       KServerBlock,
-				Sealed:     true,
-				SealedBy:   PResponses,
-				ServerType: it.Type,
-				ServerRaw:  raw,
-			})
 		}
+	}
+	if !c.eof() {
+		return nil, errInvalidJSON
 	}
 	resp.Text = textBuf.String()
 	resp.Thinking = thinkBuf.String()
-	if obj.Usage != nil {
-		resp.Usage = parseResponsesUsage(obj.Usage)
-	}
 	return resp, nil
 }

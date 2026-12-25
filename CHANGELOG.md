@@ -1,6 +1,32 @@
 # Changelog
 
-## Unreleased (Zero-Reflection Streaming & Codebase Compaction on v0.7.0)
+## Unreleased (Zero-Alloc Pull Parsing, Streaming & 90%+ Coverage on v0.7.0)
+
+- **Zero-Alloc Delta Streaming (`ir.go`, `wire.go`, `*wire.go`, `bedrock.go`)**:
+  added unexported `Delta.rawJSON` slice + `rawModeDecoder` fast path inside
+  `TranslateStream` and `Encode`, cutting `64K` token stream allocations by
+  `-99.97%` (`64,019 -> 19 allocs/op`, `344 KB -> 3.4 KB`), `anthropic->chat`
+  `1K` stream allocations by `-98.6%` (`1,015 -> 14 allocs/op`), and `chat->anthropic`
+  latency by `1.69x`. Added single-pass `crc32.Update` and zero-map delta
+  encoding in `bedrockStreamEncoder`.
+- **Single-Pass Sticky-Error `jsonCur` Pull Parser (`jsonscan.go`, `*wire.go`, `rerank.go`)**:
+  replaced `json.Unmarshal` and closure-based field/array callbacks in `parseChat`,
+  `parseAnthropic`, `parseResponses`, `parseGemini`, `DecodeWhole`, `EncodeWhole`,
+  and `rerank.go` with single-pass sticky-error `jsonCur` + `jb` byte building.
+  Delivered `1.93x-2.19x` faster `1M` cross-protocol `Parse + Build` (`14.58-17.37 ms`)
+  and `3.29x` faster `Rerank_DashScopeToBedrock` (`-89.1%` allocations).
+- **Control-Plane, Guardrails, Metrics, SigV4 & Realtime Fast Paths**:
+  added `isDeterministicCacheableRaw` (bypassing `Parse` on exact cache hits),
+  `sync.Pool` request body buffers in `api.go`, direct `[]byte` Prometheus
+  exposition in `metrics.go` (`2.12x` faster), fixed-order stack SigV4 canonical
+  headers in `bedrock.go`, first-byte `[256]bool` dispatch in `promptInjectionGuardrail`
+  (`3.05x-3.64x` faster on `32K`), and zero-reflection hot-frame paths in `realtime/translate.go`.
+  `TestStrictBenchmarkGates` (`-race`) throughput rose to `2,367.2 req/s`.
+- **90%+ Statement Test Coverage (`coverage_boost_test.go`, `realtime/coverage_test.go`)**:
+  raised statement coverage from `78.7%` to `90.0%` in root and from `72.2%`
+  to `92.4%` in `realtime/` with zero `0.0%` functions remaining.
+
+## Previously Unreleased (Initial Zero-Reflection Streaming on v0.7.0)
 
 - **Zero-Reflection JSON Stream Scanning & Stack-Value Builder (`jsonscan.go`)**:
   added zero-reflection JSON field/array scanners (`jsonForEachField`,

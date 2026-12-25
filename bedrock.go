@@ -28,15 +28,10 @@ type BedrockAuth struct {
 	Service         string // defaults to "bedrock"
 }
 
-func sha256Hex(b []byte) string {
-	sum := sha256.Sum256(b)
-	return hex.EncodeToString(sum[:])
-}
-
-func hmacSHA256(key, data []byte) []byte {
+func hmacSHA256Into(dst *[32]byte, key, data []byte) {
 	mac := hmac.New(sha256.New, key)
 	_, _ = mac.Write(data)
-	return mac.Sum(nil)
+	mac.Sum(dst[:0])
 }
 
 func signAWSv4(req *http.Request, payload []byte, auth BedrockAuth, now time.Time) {
@@ -51,8 +46,14 @@ func signAWSv4(req *http.Request, payload []byte, auth BedrockAuth, now time.Tim
 		service = "bedrock"
 	}
 	now = now.UTC()
-	amzDate, dateStamp := now.Format("20060102T150405Z"), now.Format("20060102")
-	payloadHash := sha256Hex(payload)
+	var tsBuf [16]byte
+	amzBytes := now.AppendFormat(tsBuf[:0], "20060102T150405Z")
+	amzDate := string(amzBytes)
+	dateStamp := amzDate[:8]
+	pSum := sha256.Sum256(payload)
+	var pHexBuf [64]byte
+	hex.Encode(pHexBuf[:], pSum[:])
+	payloadHash := string(pHexBuf[:])
 
 	req.Header.Set("X-Amz-Date", amzDate)
 	req.Header.Set("X-Amz-Content-Sha256", payloadHash)
@@ -63,6 +64,7 @@ func signAWSv4(req *http.Request, payload []byte, auth BedrockAuth, now time.Tim
 	if host == "" && req.URL != nil {
 		host = req.URL.Host
 	}
+	host = strings.TrimSpace(host)
 
 	canonicalURI, canonicalQuery := "/", ""
 	if req.URL != nil {
@@ -76,7 +78,7 @@ func signAWSv4(req *http.Request, payload []byte, auth BedrockAuth, now time.Tim
 				keys = append(keys, k)
 			}
 			sort.Strings(keys)
-			var parts []string
+			parts := make([]string, 0, len(keys))
 			for _, k := range keys {
 				vals := append([]string(nil), q[k]...)
 				sort.Strings(vals)
@@ -88,35 +90,80 @@ func signAWSv4(req *http.Request, payload []byte, auth BedrockAuth, now time.Tim
 		}
 	}
 
-	signed := map[string]string{"host": strings.TrimSpace(host), "x-amz-content-sha256": payloadHash, "x-amz-date": amzDate}
+	signedHeadersStr := "host;x-amz-content-sha256;x-amz-date"
 	if auth.SessionToken != "" {
-		signed["x-amz-security-token"] = auth.SessionToken
+		signedHeadersStr = "host;x-amz-content-sha256;x-amz-date;x-amz-security-token"
 	}
-	headerKeys := make([]string, 0, len(signed))
-	for k := range signed {
-		headerKeys = append(headerKeys, k)
+
+	var canonBuf [512]byte
+	canon := canonBuf[:0]
+	canon = append(canon, req.Method...)
+	canon = append(canon, '\n')
+	canon = append(canon, canonicalURI...)
+	canon = append(canon, '\n')
+	canon = append(canon, canonicalQuery...)
+	canon = append(canon, '\n')
+	canon = append(canon, "host:"...)
+	canon = append(canon, host...)
+	canon = append(canon, "\nx-amz-content-sha256:"...)
+	canon = append(canon, pHexBuf[:]...)
+	canon = append(canon, "\nx-amz-date:"...)
+	canon = append(canon, amzBytes...)
+	canon = append(canon, '\n')
+	if auth.SessionToken != "" {
+		canon = append(canon, "x-amz-security-token:"...)
+		canon = append(canon, auth.SessionToken...)
+		canon = append(canon, '\n')
 	}
-	sort.Strings(headerKeys)
-	var canonHdrs strings.Builder
-	for _, k := range headerKeys {
-		canonHdrs.WriteString(k)
-		canonHdrs.WriteByte(':')
-		canonHdrs.WriteString(signed[k])
-		canonHdrs.WriteByte('\n')
-	}
-	signedHeadersStr := strings.Join(headerKeys, ";")
-	canonicalReq := req.Method + "\n" + canonicalURI + "\n" + canonicalQuery + "\n" + canonHdrs.String() + "\n" + signedHeadersStr + "\n" + payloadHash
+	canon = append(canon, '\n')
+	canon = append(canon, signedHeadersStr...)
+	canon = append(canon, '\n')
+	canon = append(canon, pHexBuf[:]...)
 
-	scope := dateStamp + "/" + region + "/" + service + "/aws4_request"
-	stringToSign := "AWS4-HMAC-SHA256\n" + amzDate + "\n" + scope + "\n" + sha256Hex([]byte(canonicalReq))
+	canonSum := sha256.Sum256(canon)
+	var canonHex [64]byte
+	hex.Encode(canonHex[:], canonSum[:])
 
-	kDate := hmacSHA256([]byte("AWS4"+auth.SecretAccessKey), []byte(dateStamp))
-	kRegion := hmacSHA256(kDate, []byte(region))
-	kService := hmacSHA256(kRegion, []byte(service))
-	kSigning := hmacSHA256(kService, []byte("aws4_request"))
-	sig := hex.EncodeToString(hmacSHA256(kSigning, []byte(stringToSign)))
+	var stsBuf [256]byte
+	sts := stsBuf[:0]
+	sts = append(sts, "AWS4-HMAC-SHA256\n"...)
+	sts = append(sts, amzBytes...)
+	sts = append(sts, '\n')
+	sts = append(sts, amzBytes[:8]...)
+	sts = append(sts, '/')
+	sts = append(sts, region...)
+	sts = append(sts, '/')
+	sts = append(sts, service...)
+	sts = append(sts, "/aws4_request\n"...)
+	sts = append(sts, canonHex[:]...)
 
-	req.Header.Set("Authorization", "AWS4-HMAC-SHA256 Credential="+auth.AccessKeyID+"/"+scope+", SignedHeaders="+signedHeadersStr+", Signature="+sig)
+	var keyBuf [64]byte
+	initKey := append(keyBuf[:0], "AWS4"...)
+	initKey = append(initKey, auth.SecretAccessKey...)
+	var k1, k2 [32]byte
+	hmacSHA256Into(&k1, initKey, amzBytes[:8])
+	hmacSHA256Into(&k2, k1[:], []byte(region))
+	hmacSHA256Into(&k1, k2[:], []byte(service))
+	hmacSHA256Into(&k2, k1[:], []byte("aws4_request"))
+	hmacSHA256Into(&k1, k2[:], sts)
+	var sigHex [64]byte
+	hex.Encode(sigHex[:], k1[:])
+
+	var hdrBuf [256]byte
+	hdr := hdrBuf[:0]
+	hdr = append(hdr, "AWS4-HMAC-SHA256 Credential="...)
+	hdr = append(hdr, auth.AccessKeyID...)
+	hdr = append(hdr, '/')
+	hdr = append(hdr, dateStamp...)
+	hdr = append(hdr, '/')
+	hdr = append(hdr, region...)
+	hdr = append(hdr, '/')
+	hdr = append(hdr, service...)
+	hdr = append(hdr, "/aws4_request, SignedHeaders="...)
+	hdr = append(hdr, signedHeadersStr...)
+	hdr = append(hdr, ", Signature="...)
+	hdr = append(hdr, sigHex[:]...)
+	req.Header.Set("Authorization", string(hdr))
 }
 
 func appendEventStreamHeader(b []byte, name, val string) []byte {
@@ -172,10 +219,7 @@ func readEventStreamFrameInto(r io.Reader, scratch []byte) (eventType string, pa
 	if _, err = io.ReadFull(r, scratch); err != nil {
 		return "", nil, scratch, err
 	}
-	h := crc32.NewIEEE()
-	_, _ = h.Write(prelude[:])
-	_, _ = h.Write(scratch[:len(scratch)-4])
-	if h.Sum32() != binary.BigEndian.Uint32(scratch[len(scratch)-4:]) {
+	if crc32.Update(crc32.ChecksumIEEE(prelude[:]), crc32.IEEETable, scratch[:len(scratch)-4]) != binary.BigEndian.Uint32(scratch[len(scratch)-4:]) {
 		return "", nil, scratch, errors.New("quadwire: bedrock eventstream message CRC mismatch")
 	}
 
@@ -657,13 +701,16 @@ func encodeBedrockWhole(resp *Resp) ([]byte, error) {
 }
 
 type bedrockStreamDecoder struct {
-	ds     []Delta
-	toolAt map[int]ToolCall
+	ds      []Delta
+	toolAt  map[int]ToolCall
+	rawMode bool
 }
 
 func newBedrockStreamDecoder() streamDecoder {
 	return &bedrockStreamDecoder{toolAt: map[int]ToolCall{}}
 }
+
+func (d *bedrockStreamDecoder) setRawMode(v bool) { d.rawMode = v }
 
 func (d *bedrockStreamDecoder) Feed(event string, data []byte) ([]Delta, error) {
 	var blockIdx int
@@ -691,15 +738,28 @@ func (d *bedrockStreamDecoder) Feed(event string, data []byte) ([]Delta, error) 
 	}
 	if len(deltaVal) > 0 {
 		var txt, toolInput, rText, rSig string
+		var txtRaw, toolRaw, rTextRaw []byte
 		hasToolUse, hasReason := false, false
 		_ = jsonForEachField(deltaVal, func(dk, dv []byte) bool {
 			switch string(dk) {
 			case "text":
-				txt, _ = jsonDecodeString(dv)
+				if d.rawMode {
+					if lit, ne := jsonScanStringLiteral(dv); ne {
+						txtRaw = lit
+					}
+				} else {
+					txt, _ = jsonDecodeString(dv)
+				}
 			case "toolUse":
 				if dv = jsonNullTrim(dv); len(dv) > 0 {
 					hasToolUse = true
-					toolInput = jsonGetStr(dv, "input")
+					if in := jsonGetRaw(dv, "input"); len(in) > 0 {
+						if d.rawMode {
+							toolRaw, _ = jsonScanStringLiteral(in)
+						} else {
+							toolInput, _ = jsonDecodeString(in)
+						}
+					}
 				}
 			case "reasoningContent":
 				if dv = jsonNullTrim(dv); len(dv) > 0 {
@@ -707,7 +767,13 @@ func (d *bedrockStreamDecoder) Feed(event string, data []byte) ([]Delta, error) 
 					_ = jsonForEachField(dv, func(rk, rv []byte) bool {
 						switch string(rk) {
 						case "text":
-							rText, _ = jsonDecodeString(rv)
+							if d.rawMode {
+								if lit, ne := jsonScanStringLiteral(rv); ne {
+									rTextRaw = lit
+								}
+							} else {
+								rText, _ = jsonDecodeString(rv)
+							}
 						case "signature":
 							rSig, _ = jsonDecodeString(rv)
 						}
@@ -717,15 +783,15 @@ func (d *bedrockStreamDecoder) Feed(event string, data []byte) ([]Delta, error) 
 			}
 			return true
 		})
-		if txt != "" {
-			d.ds = append(d.ds, Delta{Kind: KText, Text: txt})
+		if len(txtRaw) > 0 || txt != "" {
+			d.ds = append(d.ds, Delta{Kind: KText, Text: txt, rawJSON: txtRaw})
 		}
-		if hasReason && (rText != "" || rSig != "") {
-			d.ds = append(d.ds, Delta{Kind: KThinking, Text: rText, SignatureDelta: rSig, SignedBy: PBedrock})
+		if hasReason && (len(rTextRaw) > 0 || rText != "" || rSig != "") {
+			d.ds = append(d.ds, Delta{Kind: KThinking, Text: rText, SignatureDelta: rSig, SignedBy: PBedrock, rawJSON: rTextRaw})
 		}
 		if hasToolUse {
 			tc := d.toolAt[blockIdx]
-			d.ds = append(d.ds, Delta{Kind: KToolCall, ToolIndex: blockIdx, ToolID: tc.ID, ToolName: tc.Name, ArgsDelta: toolInput})
+			d.ds = append(d.ds, Delta{Kind: KToolCall, ToolIndex: blockIdx, ToolID: tc.ID, ToolName: tc.Name, ArgsDelta: toolInput, rawJSON: toolRaw})
 		}
 	}
 	if len(stopReasonRaw) > 0 || event == "messageStop" {
@@ -759,6 +825,7 @@ type bedrockStreamEncoder struct {
 	openToolIdx, nextBlock     int
 	finish                     string
 	usage                      *Usage
+	scratch                    []byte
 }
 
 func newBedrockStreamEncoder() streamEncoder { return &bedrockStreamEncoder{} }
@@ -776,7 +843,11 @@ func (e *bedrockStreamEncoder) closeBlock() []byte {
 		return nil
 	}
 	e.hasOpen = false
-	return encodeEventStreamFrame("contentBlockStop", []byte(`{"contentBlockIndex":`+strconv.Itoa(e.nextBlock-1)+`}`))
+	b := append(e.scratch[:0], `{"contentBlockIndex":`...)
+	b = strconv.AppendInt(b, int64(e.nextBlock-1), 10)
+	b = append(b, '}')
+	e.scratch = b[:0]
+	return encodeEventStreamFrame("contentBlockStop", b)
 }
 
 func (e *bedrockStreamEncoder) Encode(d Delta) ([]byte, error) {
@@ -796,19 +867,27 @@ func (e *bedrockStreamEncoder) Encode(d Delta) ([]byte, error) {
 			idx := e.nextBlock
 			e.nextBlock++
 			e.hasOpen, e.openKind, e.openToolIdx = true, KToolCall, d.ToolIndex
-			out = append(out, encodeEventStreamFrame("contentBlockStart", mustJSON(map[string]any{
-				"contentBlockIndex": idx,
-				"start":             map[string]any{"toolUse": map[string]string{"toolUseId": d.ToolID, "name": d.ToolName}},
-			}))...)
+			b := append(e.scratch[:0], `{"contentBlockIndex":`...)
+			b = strconv.AppendInt(b, int64(idx), 10)
+			b = append(b, `,"start":{"toolUse":{"toolUseId":`...)
+			b = appendJSONString(b, d.ToolID)
+			b = append(b, `,"name":`...)
+			b = appendJSONString(b, d.ToolName)
+			b = append(b, "}}}"...)
+			e.scratch = b[:0]
+			out = append(out, encodeEventStreamFrame("contentBlockStart", b)...)
 		}
-		if d.ArgsDelta != "" {
-			out = append(out, encodeEventStreamFrame("contentBlockDelta", mustJSON(map[string]any{
-				"contentBlockIndex": e.nextBlock - 1,
-				"delta":             map[string]any{"toolUse": map[string]string{"input": d.ArgsDelta}},
-			}))...)
+		if d.ArgsDelta != "" || len(d.rawJSON) > 2 {
+			b := append(e.scratch[:0], `{"contentBlockIndex":`...)
+			b = strconv.AppendInt(b, int64(e.nextBlock-1), 10)
+			b = append(b, `,"delta":{"toolUse":{"input":`...)
+			b = appendDeltaJSONString(b, d.rawJSON, d.ArgsDelta)
+			b = append(b, "}}}"...)
+			e.scratch = b[:0]
+			out = append(out, encodeEventStreamFrame("contentBlockDelta", b)...)
 		}
 	case d.Kind == KThinking:
-		if d.Text == "" && d.SignatureDelta == "" {
+		if d.Text == "" && len(d.rawJSON) <= 2 && d.SignatureDelta == "" {
 			return nil, nil
 		}
 		out = append(out, e.ensureStarted()...)
@@ -817,17 +896,25 @@ func (e *bedrockStreamEncoder) Encode(d Delta) ([]byte, error) {
 			e.nextBlock++
 			e.hasOpen, e.openKind = true, KThinking
 		}
-		rt := map[string]string{}
-		if d.Text != "" {
-			rt["text"] = d.Text
+		b := append(e.scratch[:0], `{"contentBlockIndex":`...)
+		b = strconv.AppendInt(b, int64(e.nextBlock-1), 10)
+		b = append(b, `,"delta":{"reasoningContent":{`...)
+		wrote := false
+		if len(d.rawJSON) > 2 || d.Text != "" {
+			b = append(b, `"text":`...)
+			b = appendDeltaJSONString(b, d.rawJSON, d.Text)
+			wrote = true
 		}
 		if d.SignatureDelta != "" && (d.SignedBy == "" || d.SignedBy == PBedrock) {
-			rt["signature"] = d.SignatureDelta
+			if wrote {
+				b = append(b, ',')
+			}
+			b = append(b, `"signature":`...)
+			b = appendJSONString(b, d.SignatureDelta)
 		}
-		out = append(out, encodeEventStreamFrame("contentBlockDelta", mustJSON(map[string]any{
-			"contentBlockIndex": e.nextBlock - 1,
-			"delta":             map[string]any{"reasoningContent": rt},
-		}))...)
+		b = append(b, "}}}"...)
+		e.scratch = b[:0]
+		out = append(out, encodeEventStreamFrame("contentBlockDelta", b)...)
 	default:
 		out = append(out, e.ensureStarted()...)
 		if !e.hasOpen || e.openKind != KText {
@@ -835,10 +922,13 @@ func (e *bedrockStreamEncoder) Encode(d Delta) ([]byte, error) {
 			e.nextBlock++
 			e.hasOpen, e.openKind = true, KText
 		}
-		out = append(out, encodeEventStreamFrame("contentBlockDelta", mustJSON(map[string]any{
-			"contentBlockIndex": e.nextBlock - 1,
-			"delta":             map[string]string{"text": d.Text},
-		}))...)
+		b := append(e.scratch[:0], `{"contentBlockIndex":`...)
+		b = strconv.AppendInt(b, int64(e.nextBlock-1), 10)
+		b = append(b, `,"delta":{"text":`...)
+		b = appendDeltaJSONString(b, d.rawJSON, d.Text)
+		b = append(b, "}}"...)
+		e.scratch = b[:0]
+		out = append(out, encodeEventStreamFrame("contentBlockDelta", b)...)
 	}
 	return out, nil
 }
@@ -855,16 +945,19 @@ func (e *bedrockStreamEncoder) Flush() ([]byte, error) {
 	if sr != "tool_use" && sr != "max_tokens" {
 		sr = "end_turn"
 	}
-	out = append(out, encodeEventStreamFrame("messageStop", mustJSON(map[string]string{"stopReason": sr}))...)
+	out = append(out, encodeEventStreamFrame("messageStop", append(append([]byte(`{"stopReason":"`), sr...), `"}`...))...)
 	if e.usage != nil {
-		out = append(out, encodeEventStreamFrame("metadata", mustJSON(map[string]any{
-			"usage": map[string]int{
-				"inputTokens":           e.usage.Prompt,
-				"outputTokens":          e.usage.Completion,
-				"cacheReadInputTokens":  e.usage.CachedRead,
-				"cacheWriteInputTokens": e.usage.CachedWrite,
-			},
-		}))...)
+		b := append(e.scratch[:0], `{"usage":{"inputTokens":`...)
+		b = strconv.AppendInt(b, int64(e.usage.Prompt), 10)
+		b = append(b, `,"outputTokens":`...)
+		b = strconv.AppendInt(b, int64(e.usage.Completion), 10)
+		b = append(b, `,"cacheReadInputTokens":`...)
+		b = strconv.AppendInt(b, int64(e.usage.CachedRead), 10)
+		b = append(b, `,"cacheWriteInputTokens":`...)
+		b = strconv.AppendInt(b, int64(e.usage.CachedWrite), 10)
+		b = append(b, "}}"...)
+		e.scratch = b[:0]
+		out = append(out, encodeEventStreamFrame("metadata", b)...)
 	}
 	return out, nil
 }

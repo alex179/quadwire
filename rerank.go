@@ -1,7 +1,6 @@
 package quadwire
 
 import (
-	"encoding/json"
 	"net/http"
 	"strings"
 )
@@ -57,274 +56,534 @@ func isCountTokensPath(p string) bool {
 	return strings.HasSuffix(p, "/messages/count_tokens") || strings.HasSuffix(p, ":countTokens")
 }
 
-type rerankTextWrap struct {
-	Text string `json:"text"`
+func parseRerankTextElem(c *jsonCur) string {
+	if c.consumeNull() {
+		return ""
+	}
+	switch c.peek() {
+	case '"':
+		return c.s()
+	case '{':
+		return parseRerankTextObj(c)
+	}
+	c.skip()
+	return ""
 }
 
-func extractRerankText(raw json.RawMessage) (string, bool) {
-	var s string
-	if json.Unmarshal(raw, &s) == nil {
-		return s, true
+func parseRerankTextObj(c *jsonCur) string {
+	if c.consumeNull() {
+		return ""
 	}
-	var obj rerankTextWrap
-	if json.Unmarshal(raw, &obj) == nil {
-		return obj.Text, true
+	ef, ee, eok := c.enterObj()
+	if !eok || ee {
+		return ""
 	}
-	return "", false
+	var out string
+	for k, more := c.key(&ef); more; k, more = c.key(&ef) {
+		if string(k) == "text" {
+			out = c.s()
+		} else {
+			c.skip()
+		}
+	}
+	return out
 }
 
 // ParseRerank decodes a rerank request from standard Cohere/Jina, DashScope,
 // or Bedrock rerank JSON.
 func ParseRerank(proto string, body []byte) (*RerankRequest, error) {
-	switch proto {
-	case protoRerankDashScope:
-		var d struct {
-			Model string `json:"model"`
-			Input struct {
-				Query     string   `json:"query"`
-				Documents []string `json:"documents"`
-			} `json:"input"`
-			Parameters *struct {
-				TopN            *int  `json:"top_n"`
-				ReturnDocuments *bool `json:"return_documents"`
-			} `json:"parameters"`
-		}
-		if err := json.Unmarshal(body, &d); err != nil {
-			return nil, err
-		}
-		req := &RerankRequest{Model: d.Model, Query: d.Input.Query, Documents: d.Input.Documents}
-		if d.Parameters != nil {
-			req.TopN, req.ReturnDocuments = d.Parameters.TopN, d.Parameters.ReturnDocuments
-		}
-		return req, nil
-	case protoRerankBedrock:
-		var b struct {
-			Queries []struct {
-				TextQuery rerankTextWrap `json:"textQuery"`
-			} `json:"queries"`
-			Sources []struct {
-				Inline struct {
-					TextDoc rerankTextWrap `json:"textDocument"`
-				} `json:"inlineDocumentSource"`
-			} `json:"sources"`
-			Cfg *struct {
-				Bedrock *struct {
-					Num   *int `json:"numberOfResults"`
-					Model *struct {
-						ARN string `json:"modelArn"`
-					} `json:"modelConfiguration"`
-				} `json:"bedrockRerankingConfiguration"`
-			} `json:"rerankingConfiguration"`
-		}
-		if err := json.Unmarshal(body, &b); err != nil {
-			return nil, err
-		}
-		req := &RerankRequest{}
-		if len(b.Queries) > 0 {
-			req.Query = b.Queries[0].TextQuery.Text
-		}
-		for _, s := range b.Sources {
-			req.Documents = append(req.Documents, s.Inline.TextDoc.Text)
-		}
-		if b.Cfg != nil && b.Cfg.Bedrock != nil {
-			req.TopN = b.Cfg.Bedrock.Num
-			if b.Cfg.Bedrock.Model != nil {
-				req.Model = b.Cfg.Bedrock.Model.ARN
-			}
-		}
-		return req, nil
-	default:
-		var s struct {
-			Model           string            `json:"model"`
-			Query           string            `json:"query"`
-			Documents       []json.RawMessage `json:"documents"`
-			TopN            *int              `json:"top_n"`
-			ReturnDocuments *bool             `json:"return_documents"`
-		}
-		if err := json.Unmarshal(body, &s); err != nil {
-			return nil, err
-		}
-		req := &RerankRequest{Model: s.Model, Query: s.Query, TopN: s.TopN, ReturnDocuments: s.ReturnDocuments, Documents: make([]string, 0, len(s.Documents))}
-		for _, raw := range s.Documents {
-			if txt, ok := extractRerankText(raw); ok {
-				req.Documents = append(req.Documents, txt)
-			}
-		}
-		return req, nil
+	c := jsonCur{b: body}
+	f, empty, ok := c.enterObj()
+	if !ok {
+		return nil, errInvalidJSON
 	}
+	req := &RerankRequest{}
+	if !empty {
+		for k, more := c.key(&f); more; k, more = c.key(&f) {
+			switch proto {
+			case protoRerankDashScope:
+				switch string(k) {
+				case "model":
+					req.Model = c.s()
+				case "input":
+					if !c.consumeNull() {
+						inf, ine, inok := c.enterObj()
+						if inok && !ine {
+							for ik, imore := c.key(&inf); imore; ik, imore = c.key(&inf) {
+								switch string(ik) {
+								case "query":
+									req.Query = c.s()
+								case "documents":
+									req.Documents = c.strArr()
+								default:
+									c.skip()
+								}
+							}
+						}
+					}
+				case "parameters":
+					if !c.consumeNull() {
+						pf, pe, pok := c.enterObj()
+						if pok && !pe {
+							for pk, pmore := c.key(&pf); pmore; pk, pmore = c.key(&pf) {
+								switch string(pk) {
+								case "top_n":
+									req.TopN = c.readIntPtr()
+								case "return_documents":
+									req.ReturnDocuments = c.readBoolPtr()
+								default:
+									c.skip()
+								}
+							}
+						}
+					}
+				default:
+					c.skip()
+				}
+			case protoRerankBedrock:
+				switch string(k) {
+				case "queries":
+					if !c.consumeNull() {
+						qf, qe, qok := c.enterArr()
+						if qok && !qe {
+							idx := 0
+							for c.elem(&qf) {
+								if c.consumeNull() || idx > 0 {
+									if idx > 0 {
+										c.skip()
+									}
+									idx++
+									continue
+								}
+								ef, ee, eok := c.enterObj()
+								if eok && !ee {
+									for qk, qmore := c.key(&ef); qmore; qk, qmore = c.key(&ef) {
+										if string(qk) == "textQuery" {
+											req.Query = parseRerankTextObj(&c)
+										} else {
+											c.skip()
+										}
+									}
+								}
+								idx++
+							}
+						}
+					}
+				case "sources":
+					if !c.consumeNull() {
+						sf, se, sok := c.enterArr()
+						if sok && !se {
+							for c.elem(&sf) {
+								if c.consumeNull() {
+									continue
+								}
+								ef, ee, eok := c.enterObj()
+								var doc string
+								if eok && !ee {
+									for sk, smore := c.key(&ef); smore; sk, smore = c.key(&ef) {
+										if string(sk) == "inlineDocumentSource" && !c.consumeNull() {
+											inf, ine, inok := c.enterObj()
+											if inok && !ine {
+												for ik, imore := c.key(&inf); imore; ik, imore = c.key(&inf) {
+													if string(ik) == "textDocument" {
+														doc = parseRerankTextObj(&c)
+													} else {
+														c.skip()
+													}
+												}
+											}
+										} else {
+											c.skip()
+										}
+									}
+								}
+								req.Documents = append(req.Documents, doc)
+							}
+						}
+					}
+				case "rerankingConfiguration":
+					if !c.consumeNull() {
+						cf, ce, cok := c.enterObj()
+						if cok && !ce {
+							for ck, cmore := c.key(&cf); cmore; ck, cmore = c.key(&cf) {
+								if string(ck) == "bedrockRerankingConfiguration" && !c.consumeNull() {
+									bf, be, bok := c.enterObj()
+									if bok && !be {
+										for bk, bmore := c.key(&bf); bmore; bk, bmore = c.key(&bf) {
+											switch string(bk) {
+											case "numberOfResults":
+												req.TopN = c.readIntPtr()
+											case "modelConfiguration":
+												if !c.consumeNull() {
+													mf, me, mok := c.enterObj()
+													if mok && !me {
+														for mk, mmore := c.key(&mf); mmore; mk, mmore = c.key(&mf) {
+															if string(mk) == "modelArn" {
+																req.Model = c.s()
+															} else {
+																c.skip()
+															}
+														}
+													}
+												}
+											default:
+												c.skip()
+											}
+										}
+									}
+								} else {
+									c.skip()
+								}
+							}
+						}
+					}
+				default:
+					c.skip()
+				}
+			default:
+				switch string(k) {
+				case "model":
+					req.Model = c.s()
+				case "query":
+					req.Query = c.s()
+				case "top_n":
+					req.TopN = c.readIntPtr()
+				case "return_documents":
+					req.ReturnDocuments = c.readBoolPtr()
+				case "documents":
+					if !c.consumeNull() {
+						df, de, dok := c.enterArr()
+						if dok && !de {
+							for c.elem(&df) {
+								txt := parseRerankTextElem(&c)
+								req.Documents = append(req.Documents, txt)
+							}
+						}
+					}
+				default:
+					c.skip()
+				}
+			}
+		}
+	}
+	if !c.eof() {
+		return nil, errInvalidJSON
+	}
+	return req, nil
 }
 
 // BuildRerank encodes a RerankRequest into standard, DashScope, or Bedrock JSON.
 func BuildRerank(proto string, r *RerankRequest) ([]byte, error) {
+	capHint := 128 + len(r.Model) + len(r.Query) + len(r.Documents)*64
+	j := newJB(capHint)
+	j.b = append(j.b, '{')
 	switch proto {
 	case protoRerankDashScope:
-		out := map[string]any{"model": r.Model, "input": map[string]any{"query": r.Query, "documents": r.Documents}}
-		params := map[string]any{}
-		if r.TopN != nil {
-			params["top_n"] = r.TopN
+		j.kvAlways("model", r.Model)
+		j.openObj("input")
+		j.kvAlways("query", r.Query)
+		j.openArr("documents")
+		for i, d := range r.Documents {
+			if i > 0 {
+				j.b = append(j.b, ',')
+			}
+			j.b = appendJSONString(j.b, d)
 		}
-		if r.ReturnDocuments != nil {
-			params["return_documents"] = r.ReturnDocuments
+		j.b = append(j.b, ']', '}')
+		if r.TopN != nil || r.ReturnDocuments != nil {
+			j.openObj("parameters")
+			j.kvIntPtr("top_n", r.TopN)
+			j.kvBoolPtr("return_documents", r.ReturnDocuments)
+			j.b = append(j.b, '}')
 		}
-		if len(params) > 0 {
-			out["parameters"] = params
-		}
-		return json.Marshal(out)
+		j.b = append(j.b, '}')
+		return j.b, nil
 	case protoRerankBedrock:
-		srcs := make([]map[string]any, 0, len(r.Documents))
+		j.openArr("queries")
+		j.elemObj()
+		j.kvAlways("type", "TEXT")
+		j.openObj("textQuery")
+		j.kvAlways("text", r.Query)
+		j.b = append(j.b, '}', '}', ']')
+		j.openArr("sources")
 		for _, doc := range r.Documents {
-			srcs = append(srcs, map[string]any{"type": "INLINE", "inlineDocumentSource": map[string]any{"type": "TEXT", "textDocument": rerankTextWrap{doc}}})
+			j.elemObj()
+			j.kvAlways("type", "INLINE")
+			j.openObj("inlineDocumentSource")
+			j.kvAlways("type", "TEXT")
+			j.openObj("textDocument")
+			j.kvAlways("text", doc)
+			j.b = append(j.b, '}', '}', '}')
 		}
-		out := map[string]any{"queries": []map[string]any{{"type": "TEXT", "textQuery": rerankTextWrap{r.Query}}}, "sources": srcs}
+		j.b = append(j.b, ']')
 		if r.Model != "" || r.TopN != nil {
-			brCfg := map[string]any{}
-			if r.TopN != nil {
-				brCfg["numberOfResults"] = *r.TopN
-			}
+			j.openObj("rerankingConfiguration")
+			j.kvAlways("type", "BEDROCK_RERANKING_MODEL")
+			j.openObj("bedrockRerankingConfiguration")
+			j.kvIntPtr("numberOfResults", r.TopN)
 			if r.Model != "" {
-				brCfg["modelConfiguration"] = map[string]any{"modelArn": r.Model}
+				j.openObj("modelConfiguration")
+				j.kvAlways("modelArn", r.Model)
+				j.b = append(j.b, '}')
 			}
-			out["rerankingConfiguration"] = map[string]any{"type": "BEDROCK_RERANKING_MODEL", "bedrockRerankingConfiguration": brCfg}
+			j.b = append(j.b, '}', '}')
 		}
-		return json.Marshal(out)
+		j.b = append(j.b, '}')
+		return j.b, nil
 	default:
-		out := map[string]any{"model": r.Model, "query": r.Query, "documents": r.Documents}
-		if r.TopN != nil {
-			out["top_n"] = r.TopN
+		j.kvAlways("model", r.Model)
+		j.kvAlways("query", r.Query)
+		j.openArr("documents")
+		for i, d := range r.Documents {
+			if i > 0 {
+				j.b = append(j.b, ',')
+			}
+			j.b = appendJSONString(j.b, d)
 		}
-		if r.ReturnDocuments != nil {
-			out["return_documents"] = r.ReturnDocuments
+		j.b = append(j.b, ']')
+		j.kvIntPtr("top_n", r.TopN)
+		j.kvBoolPtr("return_documents", r.ReturnDocuments)
+		j.b = append(j.b, '}')
+		return j.b, nil
+	}
+}
+
+func parseRerankResultsArr(c *jsonCur, isBedrock bool, out *[]RerankResult) {
+	if c.consumeNull() {
+		return
+	}
+	rf, re, rok := c.enterArr()
+	if !rok || re {
+		return
+	}
+	scoreKey := "relevance_score"
+	if isBedrock {
+		scoreKey = "relevanceScore"
+	}
+	for c.elem(&rf) {
+		if c.consumeNull() {
+			continue
 		}
-		return json.Marshal(out)
+		ef, ee, eok := c.enterObj()
+		if !eok {
+			return
+		}
+		var res RerankResult
+		if !ee {
+			for k, more := c.key(&ef); more; k, more = c.key(&ef) {
+				switch string(k) {
+				case "index":
+					res.Index, _ = c.readInt()
+				case scoreKey:
+					if f, ok := c.readFloat(); ok {
+						res.RelevanceScore = f
+					}
+				case "document":
+					if isBedrock {
+						if !c.consumeNull() {
+							df, de, dok := c.enterObj()
+							if dok && !de {
+								for dk, dmore := c.key(&df); dmore; dk, dmore = c.key(&df) {
+									if string(dk) == "textDocument" {
+										res.Document = parseRerankTextObj(c)
+									} else {
+										c.skip()
+									}
+								}
+							}
+						}
+					} else {
+						res.Document = parseRerankTextElem(c)
+					}
+				default:
+					c.skip()
+				}
+			}
+		}
+		*out = append(*out, res)
 	}
 }
 
 // DecodeRerankResp parses a rerank response from standard, DashScope, or Bedrock JSON.
 func DecodeRerankResp(proto string, body []byte) (*RerankResp, error) {
-	switch proto {
-	case protoRerankDashScope:
-		var d struct {
-			RequestID string `json:"request_id"`
-			Output    struct {
-				Results []struct {
-					Index          int             `json:"index"`
-					RelevanceScore float64         `json:"relevance_score"`
-					Document       *rerankTextWrap `json:"document"`
-				} `json:"results"`
-			} `json:"output"`
-			Usage *struct {
-				TotalTokens int `json:"total_tokens"`
-			} `json:"usage"`
-		}
-		if err := json.Unmarshal(body, &d); err != nil {
-			return nil, err
-		}
-		resp := &RerankResp{ID: d.RequestID}
-		for _, r := range d.Output.Results {
-			res := RerankResult{Index: r.Index, RelevanceScore: r.RelevanceScore}
-			if r.Document != nil {
-				res.Document = r.Document.Text
+	c := jsonCur{b: body}
+	f, empty, ok := c.enterObj()
+	if !ok {
+		return nil, errInvalidJSON
+	}
+	resp := &RerankResp{}
+	var hasUsage, hasMetaTokens bool
+	var usageTotal, usagePrompt, metaInputTokens int
+	if !empty {
+		for k, more := c.key(&f); more; k, more = c.key(&f) {
+			switch proto {
+			case protoRerankDashScope:
+				switch string(k) {
+				case "request_id":
+					resp.ID = c.s()
+				case "output":
+					if !c.consumeNull() {
+						of, oe, ook := c.enterObj()
+						if ook && !oe {
+							for ok2, omore := c.key(&of); omore; ok2, omore = c.key(&of) {
+								if string(ok2) == "results" {
+									parseRerankResultsArr(&c, false, &resp.Results)
+								} else {
+									c.skip()
+								}
+							}
+						}
+					}
+				case "usage":
+					if !c.consumeNull() {
+						hasUsage = true
+						uf, ue, uok := c.enterObj()
+						if uok && !ue {
+							for uk, umore := c.key(&uf); umore; uk, umore = c.key(&uf) {
+								if string(uk) == "total_tokens" {
+									usageTotal, _ = c.readInt()
+								} else {
+									c.skip()
+								}
+							}
+						}
+					}
+				default:
+					c.skip()
+				}
+			case protoRerankBedrock:
+				if string(k) == "results" {
+					parseRerankResultsArr(&c, true, &resp.Results)
+				} else {
+					c.skip()
+				}
+			default:
+				switch string(k) {
+				case "id":
+					resp.ID = c.s()
+				case "model":
+					resp.Model = c.s()
+				case "results":
+					parseRerankResultsArr(&c, false, &resp.Results)
+				case "usage":
+					if !c.consumeNull() {
+						hasUsage = true
+						uf, ue, uok := c.enterObj()
+						if uok && !ue {
+							for uk, umore := c.key(&uf); umore; uk, umore = c.key(&uf) {
+								switch string(uk) {
+								case "prompt_tokens":
+									usagePrompt, _ = c.readInt()
+								case "total_tokens":
+									usageTotal, _ = c.readInt()
+								default:
+									c.skip()
+								}
+							}
+						}
+					}
+				case "meta":
+					if !c.consumeNull() {
+						mf, me, mok := c.enterObj()
+						if mok && !me {
+							for mk, mmore := c.key(&mf); mmore; mk, mmore = c.key(&mf) {
+								if string(mk) == "tokens" && !c.consumeNull() {
+									hasMetaTokens = true
+									tf, te, tok := c.enterObj()
+									if tok && !te {
+										for tk, tmore := c.key(&tf); tmore; tk, tmore = c.key(&tf) {
+											if string(tk) == "input_tokens" {
+												metaInputTokens, _ = c.readInt()
+											} else {
+												c.skip()
+											}
+										}
+									}
+								} else {
+									c.skip()
+								}
+							}
+						}
+					}
+				default:
+					c.skip()
+				}
 			}
-			resp.Results = append(resp.Results, res)
 		}
-		if d.Usage != nil {
-			resp.Usage = Usage{Prompt: d.Usage.TotalTokens, Protocol: PChat, Counted: true}
+	}
+	if !c.eof() {
+		return nil, errInvalidJSON
+	}
+	if proto == protoRerankDashScope {
+		if hasUsage {
+			resp.Usage = Usage{Prompt: usageTotal, Protocol: PChat, Counted: true}
 		}
-		return resp, nil
-	case protoRerankBedrock:
-		var b struct {
-			Results []struct {
-				Index          int     `json:"index"`
-				RelevanceScore float64 `json:"relevanceScore"`
-				Document       *struct {
-					TextDocument *rerankTextWrap `json:"textDocument"`
-				} `json:"document"`
-			} `json:"results"`
-		}
-		if err := json.Unmarshal(body, &b); err != nil {
-			return nil, err
-		}
-		resp := &RerankResp{}
-		for _, r := range b.Results {
-			res := RerankResult{Index: r.Index, RelevanceScore: r.RelevanceScore}
-			if r.Document != nil && r.Document.TextDocument != nil {
-				res.Document = r.Document.TextDocument.Text
-			}
-			resp.Results = append(resp.Results, res)
-		}
-		return resp, nil
-	default:
-		var s struct {
-			ID      string `json:"id"`
-			Model   string `json:"model"`
-			Results []struct {
-				Index          int             `json:"index"`
-				RelevanceScore float64         `json:"relevance_score"`
-				Document       json.RawMessage `json:"document"`
-			} `json:"results"`
-			Meta *struct {
-				Tokens *struct {
-					InputTokens int `json:"input_tokens"`
-				} `json:"tokens"`
-			} `json:"meta"`
-			Usage *struct {
-				PromptTokens int `json:"prompt_tokens"`
-				TotalTokens  int `json:"total_tokens"`
-			} `json:"usage"`
-		}
-		if err := json.Unmarshal(body, &s); err != nil {
-			return nil, err
-		}
-		resp := &RerankResp{ID: s.ID, Model: s.Model}
-		for _, r := range s.Results {
-			doc, _ := extractRerankText(r.Document)
-			resp.Results = append(resp.Results, RerankResult{Index: r.Index, RelevanceScore: r.RelevanceScore, Document: doc})
-		}
-		if s.Usage != nil {
-			pt := s.Usage.PromptTokens
+	} else if proto != protoRerankBedrock {
+		if hasUsage {
+			pt := usagePrompt
 			if pt == 0 {
-				pt = s.Usage.TotalTokens
+				pt = usageTotal
 			}
 			resp.Usage = Usage{Prompt: pt, Protocol: PChat, Counted: true}
-		} else if s.Meta != nil && s.Meta.Tokens != nil {
-			resp.Usage = Usage{Prompt: s.Meta.Tokens.InputTokens, Protocol: PChat, Counted: true}
+		} else if hasMetaTokens {
+			resp.Usage = Usage{Prompt: metaInputTokens, Protocol: PChat, Counted: true}
 		}
-		return resp, nil
 	}
+	return resp, nil
 }
 
 // EncodeRerankResp formats a RerankResp into standard, DashScope, or Bedrock JSON.
 func EncodeRerankResp(proto string, resp *RerankResp) ([]byte, error) {
+	j := newJB(128 + len(resp.Results)*80)
+	j.b = append(j.b, '{')
 	if proto == protoRerankBedrock {
-		items := make([]map[string]any, 0, len(resp.Results))
+		j.openArr("results")
 		for _, r := range resp.Results {
-			items = append(items, map[string]any{"index": r.Index, "relevanceScore": r.RelevanceScore})
+			j.elemObj()
+			j.kvInt("index", r.Index)
+			j.kvFloat("relevanceScore", r.RelevanceScore)
+			j.b = append(j.b, '}')
 		}
-		return json.Marshal(map[string]any{"results": items})
+		j.b = append(j.b, ']', '}')
+		return j.result()
 	}
-	items := make([]map[string]any, 0, len(resp.Results))
-	for _, r := range resp.Results {
-		it := map[string]any{"index": r.Index, "relevance_score": r.RelevanceScore}
-		if r.Document != "" {
-			it["document"] = map[string]string{"text": r.Document}
+	appendResults := func() {
+		j.openArr("results")
+		for _, r := range resp.Results {
+			j.elemObj()
+			j.kvInt("index", r.Index)
+			j.kvFloat("relevance_score", r.RelevanceScore)
+			if r.Document != "" {
+				j.openObj("document")
+				j.kvAlways("text", r.Document)
+				j.b = append(j.b, '}')
+			}
+			j.b = append(j.b, '}')
 		}
-		items = append(items, it)
+		j.b = append(j.b, ']')
 	}
 	if proto == protoRerankDashScope {
-		out := map[string]any{"output": map[string]any{"results": items}}
+		j.openObj("output")
+		appendResults()
+		j.b = append(j.b, '}')
 		if resp.Usage.Counted {
-			out["usage"] = map[string]any{"total_tokens": resp.Usage.Prompt}
+			j.openObj("usage")
+			j.kvInt("total_tokens", resp.Usage.Prompt)
+			j.b = append(j.b, '}')
 		}
-		return json.Marshal(out)
+		j.b = append(j.b, '}')
+		return j.result()
 	}
-	out := map[string]any{"results": items}
-	if resp.Model != "" {
-		out["model"] = resp.Model
-	}
+	appendResults()
+	j.kv("model", resp.Model)
 	if resp.Usage.Counted {
-		out["usage"] = map[string]any{"prompt_tokens": resp.Usage.Prompt, "total_tokens": resp.Usage.Prompt}
+		j.openObj("usage")
+		j.kvInt("prompt_tokens", resp.Usage.Prompt)
+		j.kvInt("total_tokens", resp.Usage.Prompt)
+		j.b = append(j.b, '}')
 	}
-	return json.Marshal(out)
+	j.b = append(j.b, '}')
+	return j.result()
 }
 
 func rerankProtoOfCandidate(c *Candidate) string {
