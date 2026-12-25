@@ -183,6 +183,106 @@ func encodeEventStreamFrame(eventType string, payload []byte) []byte {
 	return out
 }
 
+func readEventStreamFrameInto(r io.Reader, scratch []byte) (eventType string, payload []byte, nextScratch []byte, err error) {
+	var prelude [12]byte
+	if _, err = io.ReadFull(r, prelude[:]); err != nil {
+		return "", nil, scratch, err
+	}
+	totalLen := binary.BigEndian.Uint32(prelude[0:4])
+	headersLen := binary.BigEndian.Uint32(prelude[4:8])
+	preludeCRC := binary.BigEndian.Uint32(prelude[8:12])
+	if crc32.ChecksumIEEE(prelude[:8]) != preludeCRC {
+		return "", nil, scratch, errors.New("quadwire: bedrock eventstream prelude CRC mismatch")
+	}
+	if totalLen < 16 || totalLen > 16<<20 || headersLen > totalLen-16 {
+		return "", nil, scratch, errors.New("quadwire: bedrock eventstream invalid frame length")
+	}
+	need := int(totalLen) - 12
+	if cap(scratch) < need {
+		scratch = make([]byte, need)
+	} else {
+		scratch = scratch[:need]
+	}
+	if _, err = io.ReadFull(r, scratch); err != nil {
+		return "", nil, scratch, err
+	}
+	msgCRC := binary.BigEndian.Uint32(scratch[len(scratch)-4:])
+	h := crc32.NewIEEE()
+	_, _ = h.Write(prelude[:])
+	_, _ = h.Write(scratch[:len(scratch)-4])
+	if h.Sum32() != msgCRC {
+		return "", nil, scratch, errors.New("quadwire: bedrock eventstream message CRC mismatch")
+	}
+
+	hdrBytes := scratch[:headersLen]
+	payload = scratch[headersLen : len(scratch)-4]
+	off := 0
+	for off < len(hdrBytes) {
+		nlen := int(hdrBytes[off])
+		off++
+		if off+nlen >= len(hdrBytes) {
+			break
+		}
+		nameBytes := hdrBytes[off : off+nlen]
+		off += nlen
+		vtype := hdrBytes[off]
+		off++
+		switch vtype {
+		case 7: // string
+			if off+2 > len(hdrBytes) {
+				off = len(hdrBytes)
+				break
+			}
+			vlen := int(binary.BigEndian.Uint16(hdrBytes[off : off+2]))
+			off += 2
+			if off+vlen > len(hdrBytes) {
+				off = len(hdrBytes)
+				break
+			}
+			if string(nameBytes) == ":event-type" {
+				val := hdrBytes[off : off+vlen]
+				switch string(val) {
+				case "contentBlockDelta":
+					eventType = "contentBlockDelta"
+				case "messageStart":
+					eventType = "messageStart"
+				case "messageStop":
+					eventType = "messageStop"
+				case "metadata":
+					eventType = "metadata"
+				case "contentBlockStart":
+					eventType = "contentBlockStart"
+				case "contentBlockStop":
+					eventType = "contentBlockStop"
+				default:
+					eventType = string(val)
+				}
+			}
+			off += vlen
+		case 0, 1:
+		case 2:
+			off++
+		case 3:
+			off += 2
+		case 4:
+			off += 4
+		case 5, 8:
+			off += 8
+		case 9:
+			off += 16
+		case 6:
+			if off+2 <= len(hdrBytes) {
+				off += 2 + int(binary.BigEndian.Uint16(hdrBytes[off:off+2]))
+			} else {
+				off = len(hdrBytes)
+			}
+		default:
+			off = len(hdrBytes)
+		}
+	}
+	return eventType, payload, scratch, nil
+}
+
 func readEventStreamFrame(r io.Reader) (*eventStreamFrame, error) {
 	var prelude [12]byte
 	if _, err := io.ReadFull(r, prelude[:]); err != nil {

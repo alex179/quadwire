@@ -26,7 +26,9 @@ type Candidate struct {
 	Bedrock    *BedrockAuth
 	Vertex     *VertexAuth
 
-	vertexTok *vertexTokenProvider
+	vertexTok  *vertexTokenProvider
+	cachedHost string
+	lowModels  []string
 }
 
 func normalizeCandidate(c Candidate) *Candidate {
@@ -55,6 +57,13 @@ func normalizeCandidate(c Candidate) *Candidate {
 	}
 	if len(c.Models) > 0 {
 		cp.Models = append([]string(nil), c.Models...)
+		cp.lowModels = make([]string, len(c.Models))
+		for i, pat := range c.Models {
+			cp.lowModels[i] = strings.ToLower(strings.TrimSpace(pat))
+		}
+	}
+	if u, err := url.Parse(cp.BaseURL); err == nil {
+		cp.cachedHost = u.Host
 	}
 	if len(c.ModelMap) > 0 {
 		cp.ModelMap = make(map[string]string, len(c.ModelMap))
@@ -80,6 +89,9 @@ func normalizeCandidate(c Candidate) *Candidate {
 }
 
 func (c *Candidate) host() string {
+	if c.cachedHost != "" {
+		return c.cachedHost
+	}
 	u, err := url.Parse(c.BaseURL)
 	if err != nil {
 		return ""
@@ -87,11 +99,25 @@ func (c *Candidate) host() string {
 	return u.Host
 }
 
-func matchModelPattern(pattern, model string) bool {
-	p := strings.ToLower(strings.TrimSpace(pattern))
-	m := strings.ToLower(strings.TrimSpace(model))
+func isTrimmedLowerASCII(s string) bool {
+	if s != "" && (s[0] <= ' ' || s[len(s)-1] <= ' ') {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 'A' && s[i] <= 'Z' || s[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
+}
+
+func matchModelPatternLower(p, model string) bool {
 	if p == "" || p == "*" {
 		return true
+	}
+	m := model
+	if !isTrimmedLowerASCII(m) {
+		m = strings.ToLower(strings.TrimSpace(m))
 	}
 	if strings.HasPrefix(p, "*") && strings.HasSuffix(p, "*") && len(p) > 2 {
 		return strings.Contains(m, p[1:len(p)-1])
@@ -105,9 +131,25 @@ func matchModelPattern(pattern, model string) bool {
 	return p == m
 }
 
+func matchModelPattern(pattern, model string) bool {
+	p := pattern
+	if !isTrimmedLowerASCII(p) {
+		p = strings.ToLower(strings.TrimSpace(p))
+	}
+	return matchModelPatternLower(p, model)
+}
+
 func (c *Candidate) matchesModel(model string) bool {
 	if len(c.Models) == 0 || model == "" {
 		return true
+	}
+	if len(c.lowModels) == len(c.Models) {
+		for _, pat := range c.lowModels {
+			if matchModelPatternLower(pat, model) {
+				return true
+			}
+		}
+		return false
 	}
 	for _, pat := range c.Models {
 		if matchModelPattern(pat, model) {
@@ -136,14 +178,16 @@ func (c *Candidate) resolveModel(model string) string {
 }
 
 type priorityTier struct {
-	priority int
-	cands    []*Candidate
-	weighted []*Candidate
-	cursor   atomic.Uint64
+	priority    int
+	cands       []*Candidate
+	weighted    []*Candidate
+	weightedIdx []int
+	cursor      atomic.Uint64
 }
 
 type candidateRouter struct {
-	tiers []*priorityTier
+	tiers      []*priorityTier
+	totalCands int
 }
 
 func newCandidateRouter(in []Candidate) *candidateRouter {
@@ -161,21 +205,26 @@ func newCandidateRouter(in []Candidate) *candidateRouter {
 	}
 	sort.Ints(prios)
 	tiers := make([]*priorityTier, 0, len(prios))
+	total := 0
 	for _, p := range prios {
 		cs := byPrio[p]
+		total += len(cs)
 		var weighted []*Candidate
-		for _, c := range cs {
+		var weightedIdx []int
+		for idx, c := range cs {
 			for range c.Weight {
 				weighted = append(weighted, c)
+				weightedIdx = append(weightedIdx, idx)
 			}
 		}
 		tiers = append(tiers, &priorityTier{
-			priority: p,
-			cands:    cs,
-			weighted: weighted,
+			priority:    p,
+			cands:       cs,
+			weighted:    weighted,
+			weightedIdx: weightedIdx,
 		})
 	}
-	return &candidateRouter{tiers: tiers}
+	return &candidateRouter{tiers: tiers, totalCands: total}
 }
 
 func (r *candidateRouter) primary() *Candidate {
@@ -189,32 +238,36 @@ func (r *candidateRouter) selectFor(model string, isShunned func(host string) bo
 	if r == nil || len(r.tiers) == 0 {
 		return nil
 	}
-	var healthy, shunned []*Candidate
+	healthy := make([]*Candidate, 0, r.totalCands)
+	var shunned []*Candidate
 	for _, tier := range r.tiers {
 		wlen := len(tier.weighted)
 		if wlen == 0 {
 			continue
 		}
 		start := int((tier.cursor.Add(1) - 1) % uint64(wlen))
-		seen := make(map[*Candidate]struct{}, len(tier.cands))
-		var tierHealthy, tierShunned []*Candidate
+		var seenStack [32]bool
+		seen := seenStack[:]
+		if len(tier.cands) > len(seenStack) {
+			seen = make([]bool, len(tier.cands))
+		}
 		for step := range wlen {
-			c := tier.weighted[(start+step)%wlen]
-			if _, ok := seen[c]; ok {
+			pos := (start + step) % wlen
+			candIdx := tier.weightedIdx[pos]
+			if seen[candIdx] {
 				continue
 			}
-			seen[c] = struct{}{}
+			seen[candIdx] = true
+			c := tier.weighted[pos]
 			if !c.matchesModel(model) {
 				continue
 			}
 			if isShunned != nil && isShunned(c.host()) {
-				tierShunned = append(tierShunned, c)
+				shunned = append(shunned, c)
 			} else {
-				tierHealthy = append(tierHealthy, c)
+				healthy = append(healthy, c)
 			}
 		}
-		healthy = append(healthy, tierHealthy...)
-		shunned = append(shunned, tierShunned...)
 	}
 	if len(shunned) > 0 {
 		healthy = append(healthy, shunned...)
@@ -293,10 +346,9 @@ func rewriteJSONModel(body []byte, newModel string) []byte {
 						}
 						valEnd := i
 						if valEnd <= n {
-							quoted := appendJSONString(nil, newModel)
-							out := make([]byte, 0, len(body)-(valEnd-valStart)+len(quoted))
+							out := make([]byte, 0, len(body)-(valEnd-valStart)+len(newModel)+2)
 							out = append(out, body[:valStart]...)
-							out = append(out, quoted...)
+							out = appendJSONString(out, newModel)
 							out = append(out, body[valEnd:]...)
 							return out
 						}

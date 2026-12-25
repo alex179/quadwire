@@ -78,35 +78,47 @@ func redactPIIString(s string) string {
 		return s
 	}
 
-	words := strings.Split(s, " ")
-	changed := false
-	for idx, tok := range words {
-		clean := strings.Trim(tok, ",.;:!?()[]{}\"'")
-		if clean == "" {
-			continue
+	var sb strings.Builder
+	flushed := 0
+	n := len(s)
+	for pos := 0; pos < n; {
+		end := pos
+		for end < n && s[end] != ' ' {
+			end++
 		}
-		prefix := tok[:strings.Index(tok, clean)]
-		suffix := tok[len(prefix)+len(clean):]
-		var rep string
-		switch {
-		case strings.HasPrefix(clean, "sk-") && len(clean) >= 12:
-			rep = "[REDACTED_KEY]"
-		case strings.HasPrefix(clean, "AKIA") && len(clean) >= 16:
-			rep = "[REDACTED_KEY]"
-		case isEmailLike(clean):
-			rep = "[REDACTED_EMAIL]"
-		case isPhoneLike(clean):
-			rep = "[REDACTED_PHONE]"
+		tok := s[pos:end]
+		if tok != "" {
+			clean := strings.Trim(tok, ",.;:!?()[]{}\"'")
+			if clean != "" {
+				var rep string
+				switch {
+				case strings.HasPrefix(clean, "sk-") && len(clean) >= 12:
+					rep = "[REDACTED_KEY]"
+				case strings.HasPrefix(clean, "AKIA") && len(clean) >= 16:
+					rep = "[REDACTED_KEY]"
+				case isEmailLike(clean):
+					rep = "[REDACTED_EMAIL]"
+				case isPhoneLike(clean):
+					rep = "[REDACTED_PHONE]"
+				}
+				if rep != "" {
+					if sb.Len() == 0 {
+						sb.Grow(n)
+					}
+					cleanOff := strings.Index(tok, clean)
+					sb.WriteString(s[flushed : pos+cleanOff])
+					sb.WriteString(rep)
+					flushed = pos + cleanOff + len(clean)
+				}
+			}
 		}
-		if rep != "" {
-			words[idx] = prefix + rep + suffix
-			changed = true
-		}
+		pos = end + 1
 	}
-	if !changed {
+	if flushed == 0 && sb.Len() == 0 {
 		return s
 	}
-	return strings.Join(words, " ")
+	sb.WriteString(s[flushed:])
+	return sb.String()
 }
 
 func isEmailLike(s string) bool {
@@ -133,19 +145,63 @@ func isPhoneLike(s string) bool {
 }
 
 type promptInjectionGuardrail struct {
-	patterns []string
+	patterns    []string
+	hasNonASCII bool
 }
 
 // NewPromptInjectionGuardrail blocks incoming requests whose text contains any
 // disallowed case-insensitive substring pattern.
 func NewPromptInjectionGuardrail(patterns []string) Guardrail {
 	low := make([]string, 0, len(patterns))
+	nonASCII := false
 	for _, p := range patterns {
 		if t := strings.ToLower(strings.TrimSpace(p)); t != "" {
+			for i := 0; i < len(t); i++ {
+				if t[i] >= 0x80 {
+					nonASCII = true
+					break
+				}
+			}
 			low = append(low, t)
 		}
 	}
-	return &promptInjectionGuardrail{patterns: low}
+	return &promptInjectionGuardrail{patterns: low, hasNonASCII: nonASCII}
+}
+
+func containsFoldASCII(haystack, needleLower string) bool {
+	m := len(needleLower)
+	if m == 0 {
+		return true
+	}
+	if m > len(haystack) {
+		return false
+	}
+	first := needleLower[0]
+	limit := len(haystack) - m
+	for i := 0; i <= limit; i++ {
+		c := haystack[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != first {
+			continue
+		}
+		matched := true
+		for j := 1; j < m; j++ {
+			hc := haystack[i+j]
+			if hc >= 'A' && hc <= 'Z' {
+				hc += 'a' - 'A'
+			}
+			if hc != needleLower[j] {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return true
+		}
+	}
+	return false
 }
 
 func (g *promptInjectionGuardrail) CheckRequest(_ context.Context, req *Request, _ *http.Request) *GuardrailRejection {
@@ -154,6 +210,18 @@ func (g *promptInjectionGuardrail) CheckRequest(_ context.Context, req *Request,
 	}
 	checkText := func(txt string) *GuardrailRejection {
 		if txt == "" {
+			return nil
+		}
+		if !g.hasNonASCII {
+			for _, pat := range g.patterns {
+				if containsFoldASCII(txt, pat) {
+					return &GuardrailRejection{
+						StatusCode: http.StatusBadRequest,
+						ErrType:    "policy_violation",
+						Message:    "request blocked by guardrail policy",
+					}
+				}
+			}
 			return nil
 		}
 		low := strings.ToLower(txt)

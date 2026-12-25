@@ -20,18 +20,24 @@ func ResamplePCM16(pcm []byte, inRate, outRate int) []byte {
 		return nil
 	}
 	out := make([]byte, outSamples*2)
+	const shift = 16
+	const one = 1 << shift
+	const mask = one - 1
+	stepFP := (uint64(inRate) << shift) / uint64(outRate)
+	lastSample := int16(binary.LittleEndian.Uint16(pcm[(inSamples-1)*2:]))
+	var posFP uint64
 	for i := range outSamples {
-		pos := float64(i) * float64(inRate) / float64(outRate)
-		idx := int(pos)
+		cur := posFP
+		posFP += stepFP
+		idx := int(cur >> shift)
 		if idx >= inSamples-1 {
-			s := int16(binary.LittleEndian.Uint16(pcm[(inSamples-1)*2:]))
-			binary.LittleEndian.PutUint16(out[i*2:], uint16(s))
+			binary.LittleEndian.PutUint16(out[i*2:], uint16(lastSample))
 			continue
 		}
-		frac := pos - float64(idx)
-		s0 := int16(binary.LittleEndian.Uint16(pcm[idx*2:]))
-		s1 := int16(binary.LittleEndian.Uint16(pcm[(idx+1)*2:]))
-		interp := float64(s0)*(1.0-frac) + float64(s1)*frac
+		f := int64(cur & mask)
+		s0 := int64(int16(binary.LittleEndian.Uint16(pcm[idx*2:])))
+		s1 := int64(int16(binary.LittleEndian.Uint16(pcm[(idx+1)*2:])))
+		interp := (s0*(one-f) + s1*f) >> shift
 		if interp > 32767 {
 			interp = 32767
 		} else if interp < -32768 {

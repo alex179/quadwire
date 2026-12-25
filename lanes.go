@@ -292,12 +292,42 @@ func newRPM(limit int) *rpmWindow {
 	if limit < 0 {
 		limit = 0
 	}
+	initCap := limit
+	if initCap > 256 {
+		initCap = 256
+	}
 	return &rpmWindow{
-		ring:    make([]time.Time, limit),
+		ring:    make([]time.Time, initCap),
 		limit:   limit,
 		slack:   time.Second,
 		longest: 2 * time.Minute,
 	}
+}
+
+func (w *rpmWindow) growLocked() {
+	cur := len(w.ring)
+	newLen := cur * 2
+	if newLen < 64 {
+		newLen = 64
+	}
+	if newLen > w.limit {
+		newLen = w.limit
+	}
+	if newLen <= cur {
+		return
+	}
+	next := make([]time.Time, newLen)
+	if w.count > 0 && cur > 0 {
+		first := cur - w.head
+		if first >= w.count {
+			copy(next, w.ring[w.head:w.head+w.count])
+		} else {
+			copy(next, w.ring[w.head:])
+			copy(next[first:], w.ring[:w.count-first])
+		}
+	}
+	w.ring = next
+	w.head = 0
 }
 
 // reserve reports room now, or when the window opens.
@@ -315,6 +345,9 @@ func (w *rpmWindow) reserve(now time.Time) (ok bool, retryAfter time.Duration) {
 		w.count--
 	}
 	if w.count < w.limit {
+		if w.count == len(w.ring) {
+			w.growLocked()
+		}
 		tail := (w.head + w.count) % len(w.ring)
 		w.ring[tail] = now
 		w.count++
@@ -417,6 +450,14 @@ func (w *tpmWindow) add(now time.Time, tokens int) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.pruneLocked(now)
+	if n := len(w.entries); n > 0 {
+		last := &w.entries[n-1]
+		if dt := now.Sub(last.at); dt >= 0 && dt < time.Millisecond {
+			last.tokens += tokens
+			w.sum += tokens
+			return
+		}
+	}
 	w.entries = append(w.entries, tpmEntry{at: now, tokens: tokens})
 	w.sum += tokens
 }

@@ -19,7 +19,7 @@ type RateLimitStore interface {
 // MemoryRateLimitStore is a concurrency-safe in-memory RateLimitStore using
 // rolling minute windows and per-key session counters.
 type MemoryRateLimitStore struct {
-	mu       sync.Mutex
+	mu       sync.RWMutex
 	rpms     map[string]*rpmWindow
 	tpms     map[string]*tpmWindow
 	sessions map[string]int
@@ -38,13 +38,18 @@ func (s *MemoryRateLimitStore) AllowRPM(_ context.Context, key string, limit int
 	if limit <= 0 {
 		return true, 0, nil
 	}
-	s.mu.Lock()
+	s.mu.RLock()
 	w := s.rpms[key]
+	s.mu.RUnlock()
 	if w == nil || w.limit != limit {
-		w = newRPM(limit)
-		s.rpms[key] = w
+		s.mu.Lock()
+		w = s.rpms[key]
+		if w == nil || w.limit != limit {
+			w = newRPM(limit)
+			s.rpms[key] = w
+		}
+		s.mu.Unlock()
 	}
-	s.mu.Unlock()
 	ok, retry := w.reserve(time.Now())
 	return ok, retry, nil
 }
@@ -53,13 +58,18 @@ func (s *MemoryRateLimitStore) AllowTPM(_ context.Context, key string, estTokens
 	if limit <= 0 {
 		return true, 0, nil
 	}
-	s.mu.Lock()
+	s.mu.RLock()
 	w := s.tpms[key]
+	s.mu.RUnlock()
 	if w == nil || w.limit != limit {
-		w = newTPM(limit)
-		s.tpms[key] = w
+		s.mu.Lock()
+		w = s.tpms[key]
+		if w == nil || w.limit != limit {
+			w = newTPM(limit)
+			s.tpms[key] = w
+		}
+		s.mu.Unlock()
 	}
-	s.mu.Unlock()
 	ok, retry := w.allow(time.Now(), estTokens)
 	return ok, retry, nil
 }
@@ -68,9 +78,9 @@ func (s *MemoryRateLimitStore) AddTPM(_ context.Context, key string, tokens int,
 	if tokens <= 0 {
 		return nil
 	}
-	s.mu.Lock()
+	s.mu.RLock()
 	w := s.tpms[key]
-	s.mu.Unlock()
+	s.mu.RUnlock()
 	if w != nil {
 		w.add(time.Now(), tokens)
 	}

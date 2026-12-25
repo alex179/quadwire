@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 // VirtualKey defines per-tenant/per-key access policies, rate caps, and USD
@@ -29,7 +30,7 @@ type KeyStore interface {
 
 type memKeyEntry struct {
 	vk          VirtualKey
-	spendMicros int64
+	spendMicros atomic.Int64
 }
 
 // MemoryKeyStore is a concurrency-safe in-memory KeyStore implementation.
@@ -96,11 +97,12 @@ func (s *MemoryKeyStore) AddSpend(_ context.Context, rawKey string, costUSD floa
 	if micros <= 0 {
 		return
 	}
-	s.mu.Lock()
-	if e, ok := s.entries[rawKey]; ok {
-		e.spendMicros += micros
+	s.mu.RLock()
+	e, ok := s.entries[rawKey]
+	s.mu.RUnlock()
+	if ok {
+		e.spendMicros.Add(micros)
 	}
-	s.mu.Unlock()
 }
 
 func (s *MemoryKeyStore) SpendUSD(_ context.Context, rawKey string) float64 {
@@ -108,12 +110,12 @@ func (s *MemoryKeyStore) SpendUSD(_ context.Context, rawKey string) float64 {
 		return 0
 	}
 	s.mu.RLock()
-	defer s.mu.RUnlock()
 	e, ok := s.entries[rawKey]
+	s.mu.RUnlock()
 	if !ok {
 		return 0
 	}
-	return float64(e.spendMicros) / 1e6
+	return float64(e.spendMicros.Load()) / 1e6
 }
 
 func (vk *VirtualKey) allowsModel(model string) bool {

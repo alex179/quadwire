@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"io"
 	"strings"
 	"sync"
 	"time"
@@ -122,12 +123,15 @@ func (c *MemoryCache) Set(_ context.Context, key string, entry *CachedResponse, 
 
 func exactCacheKey(clientProto, model string, body []byte) string {
 	h := sha256.New()
-	h.Write([]byte(clientProto))
-	h.Write([]byte{0})
-	h.Write([]byte(model))
-	h.Write([]byte{0})
-	h.Write(body)
-	return hex.EncodeToString(h.Sum(nil))
+	_, _ = io.WriteString(h, clientProto)
+	_, _ = h.Write([]byte{0})
+	_, _ = io.WriteString(h, model)
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write(body)
+	var sum [sha256.Size]byte
+	var hexBuf [sha256.Size * 2]byte
+	hex.Encode(hexBuf[:], h.Sum(sum[:0]))
+	return string(hexBuf[:])
 }
 
 func isDeterministicCacheable(req *Request) bool {

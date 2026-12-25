@@ -118,15 +118,17 @@ func DecodeStream(proto string, data []byte) ([]Delta, error) {
 	if proto == PBedrock {
 		br := bytes.NewReader(data)
 		var ds []Delta
+		var scratch []byte
 		for {
-			f, ferr := readEventStreamFrame(br)
+			ev, payload, nextScratch, ferr := readEventStreamFrameInto(br, scratch)
+			scratch = nextScratch
 			if ferr != nil {
 				if errors.Is(ferr, io.EOF) {
 					break
 				}
 				return ds, ferr
 			}
-			chunk, cerr := dec.Feed(f.Headers[":event-type"], f.Payload)
+			chunk, cerr := dec.Feed(ev, payload)
 			if cerr != nil {
 				return ds, cerr
 			}
@@ -214,15 +216,17 @@ func TranslateStream(srcProto, dstProto string, src io.Reader, dst io.Writer) (*
 		return nil
 	}
 	if srcProto == PBedrock {
+		var scratch []byte
 		for {
-			f, ferr := readEventStreamFrame(src)
+			ev, payload, nextScratch, ferr := readEventStreamFrameInto(src, scratch)
+			scratch = nextScratch
 			if ferr != nil {
 				if errors.Is(ferr, io.EOF) {
 					break
 				}
 				return usage, ferr
 			}
-			ds, derr := dec.Feed(f.Headers[":event-type"], f.Payload)
+			ds, derr := dec.Feed(ev, payload)
 			if derr != nil {
 				return usage, derr
 			}

@@ -1,5 +1,28 @@
 # Changelog
 
+## Unreleased (Performance Hardening on v0.7.0)
+
+- **Rate Limiter Memory & Contention (`lanes.go`, `store.go`)**: switched
+  `rpmWindow` from eager `make([]time.Time, limit)` allocation to lazy circular
+  growth (`cap <= 256`, doubling on demand up to `limit`), added 1ms coalescing
+  in `tpmWindow.add`, and converted `MemoryRateLimitStore` to `sync.RWMutex`
+  read-fast-path lookups.
+- **Router & Guardrail Zero-Alloc Paths (`router.go`, `middleware.go`, `keys.go`, `cache.go`)**:
+  cached `Candidate` parsed hosts and lowercased model globs, replaced per-tier
+  `seen` map allocations in `candidateRouter.selectFor` with stack `[32]bool`,
+  eliminated `strings.Split` and full-string `strings.ToLower` allocations in
+  PII redaction and ASCII prompt-injection checks, made `MemoryKeyStore` spend
+  accrual atomic under `RLock`, and stack-allocated `exactCacheKey` buffers.
+- **Bedrock EventStream & Realtime PCM (`bedrock.go`, `wire.go`, `realtime/pcm.go`)**:
+  added `readEventStreamFrameInto` with reusable scratch buffers and zero-map
+  `:event-type` extraction, and switched `ResamplePCM16` to Q16 fixed-point
+  integer arithmetic.
+- **Strict Benchmark & Stress Gate Suites (`strict_bench_test.go`, `realtime/bench_test.go`)**:
+  added microbenchmarks and `TestStrictBenchmarkGates` covering multi-upstream
+  routing, Bedrock SigV4/EventStream, pricing, guardrails, virtual keys, rate
+  limits, cache churn, Prometheus scrapes, full-stack control-plane overhead, and
+  real-time PCM/WebSocket translation.
+
 ## v0.7.0: 2026-12-25
 
 - **Distributed Rate-Limit Store Interface (`store.go`)**: added `RateLimitStore`
