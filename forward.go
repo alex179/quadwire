@@ -127,6 +127,21 @@ func (m *routeMux) Handler(*http.Request) (any, string) { return nil, "" }
 func (g *Gateway) keySessions(mux *routeMux, n http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		key := requestKey(r)
+		cfg := g.config()
+		if cfg.store != nil && g.sessions.defaultCap > 0 {
+			release, ok, err := cfg.store.AcquireSession(r.Context(), key, g.sessions.defaultCap)
+			if err == nil {
+				if !ok {
+					writeProtoError(w, ProtoOfPath(r.URL.Path), http.StatusTooManyRequests, "rate_limit_error", "session limit reached")
+					return
+				}
+				if release != nil {
+					defer release()
+				}
+				n.ServeHTTP(w, r)
+				return
+			}
+		}
 		release, ok := g.sessions.enter(key, r.URL.Query().Get("session") != "")
 		if !ok {
 			writeProtoError(w, ProtoOfPath(r.URL.Path), http.StatusTooManyRequests, "rate_limit_error", "session limit reached")
@@ -327,6 +342,19 @@ func (g *Gateway) tpmWindowFor(who string) *tpmWindow {
 }
 
 func (g *Gateway) checkTPM(who string, est int) (bool, time.Duration) {
+	cfg := g.config()
+	if cfg.store != nil {
+		limit := cfg.tpmLimits[who]
+		if limit == 0 {
+			limit = cfg.tpmLimits[""]
+		}
+		if limit > 0 {
+			ok, retry, err := cfg.store.AllowTPM(context.Background(), who, est, limit, time.Minute)
+			if err == nil {
+				return ok, retry
+			}
+		}
+	}
 	w := g.tpmWindowFor(who)
 	if w == nil {
 		return true, 0
@@ -338,11 +366,37 @@ func (g *Gateway) addTPM(who string, u *Usage) {
 	if u == nil || !u.Counted {
 		return
 	}
+	cfg := g.config()
+	if cfg.store != nil {
+		_ = cfg.store.AddTPM(context.Background(), who, u.Prompt+u.Completion, time.Minute)
+		return
+	}
 	w := g.tpmWindowFor(who)
 	if w == nil {
 		return
 	}
 	w.add(time.Now(), u.Prompt+u.Completion)
+}
+
+type cacheCaptureWriter struct {
+	rw     http.ResponseWriter
+	status int
+	body   bytes.Buffer
+}
+
+func (cw *cacheCaptureWriter) Header() http.Header { return cw.rw.Header() }
+func (cw *cacheCaptureWriter) WriteHeader(code int) {
+	cw.status = code
+	cw.rw.WriteHeader(code)
+}
+func (cw *cacheCaptureWriter) Write(p []byte) (int, error) {
+	cw.body.Write(p)
+	return cw.rw.Write(p)
+}
+func (cw *cacheCaptureWriter) Flush() {
+	if fl, ok := cw.rw.(http.Flusher); ok {
+		fl.Flush()
+	}
 }
 
 func (g *Gateway) serve(w http.ResponseWriter, r *http.Request, body []byte) {
@@ -362,6 +416,56 @@ func (g *Gateway) serve(w http.ResponseWriter, r *http.Request, body []byte) {
 	if model == "" && clientProto == PBedrock {
 		model = modelFromBedrockPath(r.URL.Path)
 	}
+
+	var vk *VirtualKey
+	var callerTok string
+	var keyLim RateLimitStore
+	if cfg.keyStore != nil {
+		callerTok = extractCallerToken(r)
+		var ok bool
+		vk, ok = cfg.keyStore.Lookup(r.Context(), callerTok)
+		if !ok || vk == nil || vk.Disabled {
+			g.metrics.errors4xx.Add(1)
+			writeProtoError(w, clientProto, http.StatusUnauthorized, "authentication_error", "invalid or disabled API key")
+			return
+		}
+		if !vk.allowsModel(model) {
+			g.metrics.errors4xx.Add(1)
+			writeProtoError(w, clientProto, http.StatusForbidden, "permission_error", "model not permitted for virtual key: "+model)
+			return
+		}
+		if vk.BudgetUSD > 0 && cfg.keyStore.SpendUSD(r.Context(), callerTok) >= vk.BudgetUSD {
+			g.metrics.errors4xx.Add(1)
+			writeProtoError(w, clientProto, http.StatusPaymentRequired, "insufficient_quota", "virtual key USD budget exceeded")
+			return
+		}
+		keyLim = cfg.store
+		if keyLim == nil {
+			keyLim = cfg.keyLimiter
+		}
+		if keyLim != nil {
+			if vk.MaxRPM > 0 {
+				if ok, retry, _ := keyLim.AllowRPM(r.Context(), "vk:"+callerTok, vk.MaxRPM, time.Minute); !ok {
+					secs := max(1, int(retry.Seconds()))
+					g.metrics.errors429.Add(1)
+					w.Header().Set("Retry-After", strconv.Itoa(secs))
+					writeProtoError(w, clientProto, http.StatusTooManyRequests, "rate_limit_error", "virtual key RPM limit exceeded")
+					return
+				}
+			}
+			if vk.MaxTPM > 0 {
+				est := max(1, len(body)/4)
+				if ok, retry, _ := keyLim.AllowTPM(r.Context(), "vk:"+callerTok, est, vk.MaxTPM, time.Minute); !ok {
+					secs := max(1, int(retry.Seconds()))
+					g.metrics.errors429.Add(1)
+					w.Header().Set("Retry-After", strconv.Itoa(secs))
+					writeProtoError(w, clientProto, http.StatusTooManyRequests, "rate_limit_error", "virtual key TPM limit exceeded")
+					return
+				}
+			}
+		}
+	}
+
 	cands := cfg.router.selectFor(model, g.isHostShunned)
 	if len(cands) == 0 {
 		g.metrics.errors5xx.Add(1)
@@ -381,11 +485,77 @@ func (g *Gateway) serve(w http.ResponseWriter, r *http.Request, body []byte) {
 	}
 	var traceRes TraceResult
 	defer func() {
+		if vk != nil {
+			if traceRes.CostUSD > 0 {
+				cfg.keyStore.AddSpend(ctx, callerTok, traceRes.CostUSD)
+			}
+			if keyLim != nil && vk.MaxTPM > 0 && traceRes.Usage.Counted {
+				_ = keyLim.AddTPM(ctx, "vk:"+callerTok, traceRes.Usage.Prompt+traceRes.Usage.Completion, time.Minute)
+			}
+		}
 		if endTrace != nil {
 			traceRes.Duration = time.Since(reqStart)
 			endTrace(traceRes)
 		}
 	}()
+
+	var exactKey, promptText string
+	var cacheable bool
+	if cfg.cache != nil || cfg.semCache != nil {
+		if parsedReq, perr := Parse(clientProto, body); perr == nil && isDeterministicCacheable(parsedReq) {
+			cacheable = true
+			exactKey = exactCacheKey(clientProto, model, body)
+			if cfg.semCache != nil {
+				promptText = extractPromptText(parsedReq)
+			}
+			if cfg.cache != nil {
+				if hit, ok := cfg.cache.Get(ctx, exactKey); ok {
+					g.metrics.cacheHitsTotal.Add(1)
+					traceRes.CacheHit = true
+					traceRes.StatusCode = hit.StatusCode
+					if traceRes.StatusCode == 0 {
+						traceRes.StatusCode = http.StatusOK
+					}
+					if hit.ContentType != "" {
+						w.Header().Set("Content-Type", hit.ContentType)
+					} else {
+						w.Header().Set("Content-Type", "application/json")
+					}
+					w.Header().Set("X-Quadwire-Cache", "HIT")
+					w.WriteHeader(traceRes.StatusCode)
+					_, _ = w.Write(hit.Body)
+					return
+				}
+			}
+			if cfg.semCache != nil && promptText != "" {
+				if hit, ok := cfg.semCache.Lookup(ctx, model, promptText); ok {
+					g.metrics.cacheHitsTotal.Add(1)
+					traceRes.CacheHit = true
+					traceRes.StatusCode = hit.StatusCode
+					if traceRes.StatusCode == 0 {
+						traceRes.StatusCode = http.StatusOK
+					}
+					if hit.ContentType != "" {
+						w.Header().Set("Content-Type", hit.ContentType)
+					} else {
+						w.Header().Set("Content-Type", "application/json")
+					}
+					w.Header().Set("X-Quadwire-Cache", "HIT")
+					w.WriteHeader(traceRes.StatusCode)
+					_, _ = w.Write(hit.Body)
+					return
+				}
+			}
+		}
+	}
+
+	outWriter := w
+	var capW *cacheCaptureWriter
+	if cacheable {
+		w.Header().Set("X-Quadwire-Cache", "MISS")
+		capW = &cacheCaptureWriter{rw: w, status: http.StatusOK}
+		outWriter = capW
+	}
 
 	maxAttempts := len(cands)
 	if maxAttempts < 3 {
@@ -438,12 +608,27 @@ func (g *Gateway) serve(w http.ResponseWriter, r *http.Request, body []byte) {
 			startedAt:   reqStart,
 		}
 
-		lastRes, lastErrBody, wrote, lastErr = g.attemptOnceCandidate(ctx, cfg, w, cand, candAttr, body, &traceRes)
+		lastRes, lastErrBody, wrote, lastErr = g.attemptOnceCandidate(ctx, cfg, outWriter, cand, candAttr, body, &traceRes)
 		if wrote {
 			if lastRes != nil {
 				traceRes.StatusCode = lastRes.StatusCode
 			} else {
 				traceRes.StatusCode = http.StatusOK
+			}
+			if capW != nil && capW.status == http.StatusOK && capW.body.Len() > 0 {
+				entry := &CachedResponse{
+					Body:        append([]byte(nil), capW.body.Bytes()...),
+					ContentType: w.Header().Get("Content-Type"),
+					StatusCode:  http.StatusOK,
+					Usage:       traceRes.Usage,
+					CreatedAt:   time.Now(),
+				}
+				if cfg.cache != nil {
+					cfg.cache.Set(ctx, exactKey, entry, cfg.cacheTTL)
+				}
+				if cfg.semCache != nil && promptText != "" {
+					cfg.semCache.Store(ctx, model, promptText, entry)
+				}
 			}
 			return
 		}

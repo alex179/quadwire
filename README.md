@@ -56,14 +56,24 @@ http.Handle("/v1/", g)
 | `BuildWithDialect(proto, dialect, req)` | IR -> vendor-tailored wire request |
 | `ParseEmbed(proto, body)` / `BuildEmbed(proto, req)` | Bidirectional OpenAI <-> Gemini embeddings IR |
 
-`proto` is one of `PChat`, `PAnthropic`, `PGemini`, `PResponses`. `Options.UpstreamDialect` defaults to `DialectAuto` (inferred from `BaseURL` and model name, or explicit across `DialectOpenAI`, `DialectAnthropic`, `DialectGemini`, `DialectDeepSeek`, `DialectQwen`, `DialectDoubao`, `DialectMiniMax`, `DialectGLM`, `DialectKimi`, `DialectHunyuan`, `DialectStepFun`, `DialectAzure`).
+`proto` is one of `PChat`, `PAnthropic`, `PGemini`, `PResponses`, `PBedrock`. `Options.UpstreamDialect` defaults to `DialectAuto` (inferred from `BaseURL` and model name, or explicit across `DialectOpenAI`, `DialectAnthropic`, `DialectGemini`, `DialectDeepSeek`, `DialectQwen`, `DialectDoubao`, `DialectMiniMax`, `DialectGLM`, `DialectKimi`, `DialectHunyuan`, `DialectStepFun`, `DialectAzure`, `DialectBedrock`, `DialectVertex`).
 
-## Multi-Upstream Routing, TPM & Observability
+| `ParseRerank` / `BuildRerank` | Standard `/v1/rerank` <-> DashScope <-> Bedrock Rerank IR |
+| `ParseMediaJob` / `BuildMediaJob` | Async image/video tasks (OpenAI, Ark, Wanx, Gemini Veo) |
 
-- `Options.Candidates` (`[]Candidate`): model glob allowlists (`*`, `prefix*`, `*suffix`), per-candidate `ModelMap` alias rewriting (`rewriteJSONModel` on passthrough without full decode), priority tiers, weighted round-robin scheduling, shun-aware candidate ordering, and automatic failover across `429`/`5xx`/transport errors.
-- `DialectAzure`: `.openai.azure.com` / `.cognitiveservices.azure.com` dialect detection, deployment-scoped URLs (`/openai/deployments/{model}/chat/completions`, `/embeddings`, `/openai/v1/responses`), `api-version` handling, and `api-key` authentication.
-- `Options.TPMWindows`: rolling 61s token-per-minute admission control with HTTP 429 `Retry-After` or candidate failover when primary budget is exhausted.
-- `Gateway.Stats()`: atomic traffic, passthrough/translate, failover, error (`4xx`/`429`/`5xx`/transport), and token counters.
+## Multi-Upstream Routing, Cloud Native, Control Plane & Caching
+
+- `Options.Candidates` (`[]Candidate`): model glob allowlists (`*`, `prefix*`, `*suffix`), per-candidate `ModelMap` alias rewriting (`rewriteJSONModel` on passthrough without full decode), priority tiers, weighted round-robin scheduling, shun-aware candidate ordering, and automatic failover across `429`/`5xx`/transport errors (including chat, embeddings, rerank, and idempotent passthrough).
+- **Cloud Native Providers**:
+  - `DialectAzure`: `.openai.azure.com` / `.cognitiveservices.azure.com` deployment URLs and `api-key` auth.
+  - `PBedrock` / `DialectBedrock` (`BedrockAuth`): pure-stdlib AWS SigV4 signing (`crypto/hmac` + `crypto/sha256`), AWS Converse request/response translation, and binary `application/vnd.amazon.eventstream` framing/decoding.
+  - `DialectVertex` (`VertexAuth`): pure-stdlib Google Cloud Service Account RS256 JWT OAuth2 token exchange with thread-safe caching, regional publisher URLs, and Vertex Anthropic `rawPredict` payloads.
+- **Control Plane & Governance (`v0.6.0` - `v0.7.0`)**:
+  - `Gateway.Reload(Options)`: lock-free `atomic.Pointer` hot config reload without dropping idle transports or cumulative metrics.
+  - `Options.Pricing` (`PricingTable`, `CalculateCost`): USD cost computation with cache discounts and long-context threshold multipliers recorded on `Record.CostUSD` and `Gateway.Stats().TotalCostMicros`.
+  - `Gateway.PrometheusHandler()` & `Options.TraceHook`: zero-dependency Prometheus `/metrics` exposition with lock-free **TTFT**, **TPOT**, and **E2E** latency histograms plus span lifecycle hooks.
+  - `Options.Guardrails` (`NewPIIRedactGuardrail`, `NewPromptInjectionGuardrail`, `NewModelAllowlistGuardrail`): pre-dispatch PII redaction and request/response policy validation.
+  - `Options.RateLimitStore` (`RateLimitStore`, `MemoryRateLimitStore`), `Options.Cache` / `Options.SemanticCache` (`MemoryCache`), and `Options.KeyStore` (`VirtualKey`, `MemoryKeyStore` with 401/403/402 enforcement and spend accrual).
 
 ## Cross-Protocol Feature Coverage
 
@@ -82,18 +92,29 @@ http.Handle("/v1/", g)
   cross-vendor mapping for `web_search`, `code_interpreter`, `file_search`, and
   `url_context`, plus `Resp.ServerBlocks` and `Delta.{ServerType,ServerRaw}` for
   server tool calls, search results, and Gemini `groundingMetadata`.
-- **Embeddings & Non-Chat Passthrough**: `/v1/embeddings` <-> Gemini
-  `:embedContent`/`:batchEmbedContents` translation, plus zero-buffer streaming
-  passthrough for multipart uploads (`files`, `audio/transcriptions`, `images`),
-  `GET`/`DELETE`, and binary payloads.
-- **Realtime WebSocket Submodule (`realtime/`)**: standalone module
+- **Embeddings, Rerank, CountTokens & Async Media**: `/v1/embeddings` <->
+  Gemini `:embedContent`/`:batchEmbedContents` translation, `/v1/rerank` <->
+  DashScope <-> Bedrock Rerank translation, `/v1/messages/count_tokens` <->
+  Gemini `:countTokens`, async image/video job IR (`media_jobs.go`), plus zero-buffer
+  streaming passthrough for multipart uploads (`files`, `audio/transcriptions`,
+  `images`), `GET`/`DELETE`, and binary payloads.
+- **Realtime WebSocket & WebRTC Submodule (`realtime/`)**: standalone module
   `github.com/alex179/quadwire/realtime` (isolating `github.com/coder/websocket`
-  outside the zero-dep root module) providing `realtime.Proxy` with `MaxSessions`
-  HTTP 429 enforcement, usage sniffing, Azure Realtime (`api-key` + `api-version`),
-  PCM16 24kHz <-> 16kHz resampling (`realtime/pcm.go`), and bidirectional OpenAI
-  Realtime <-> Gemini Live frame translation (session instructions/voice/modalities/tools,
-  interrupts, audio buffers, and tool calls/responses).
-- **Extended Protocol & Embedding Fields**: Chat `logprobs`/`top_logprobs`/`n`/`modalities`/`audio`/`metadata`, Gemini `executableCode`/`codeExecutionResult` preservation, Anthropic `citations` whole capture and automatic `anthropic-beta` injection (`pdfs-2024-09-25`, `prompt-caching-2024-07-31`), plus Gemini `taskType`/`title` and OpenAI token ID arrays (`InputTokens`) on embeddings.
+  outside the zero-dep root module) providing `realtime.Proxy` (WebSocket) and
+  `realtime.WebRTCProxy` (`/v1/realtime/sessions` and `/v1/realtime/calls` SDP),
+  `MaxSessions` caps, usage + cost calculation, Azure Realtime, PCM16 24kHz <->
+  16kHz resampling (`realtime/pcm.go`), and full OpenAI Realtime <-> Gemini Live
+  frame translation (instructions/voice/modalities/tools, interrupts, `clear`/
+  `truncate`, image frames, and tool calls/responses).
+- **Extended Protocol & Embedding Fields**: Chat `logprobs`/`top_logprobs`/`n`/
+  `modalities`/`audio`/`metadata`/`prediction`/`web_search_options`/`logit_bias`/
+  `n > 1` choices; Responses `background`/`conversation`/`include`/`max_tool_calls`/
+  `prompt`/`encrypted_content` and `shell`/`apply_patch`/`mcp`/`image_generation`/
+  `refusal` stream events; Anthropic `mcp_servers`/`container`/`context_management`/
+  `output_config.effort`, `citations`, and automatic `anthropic-beta` injection;
+  Gemini `googleMaps`, `computerUse`, `mediaResolution`, `speechConfig`,
+  `retrievalConfig`, `videoMetadata.fps`, `executableCode`/`codeExecutionResult`;
+  plus Gemini `taskType`/`title` and OpenAI `InputTokens` on embeddings.
 - **Sampling & Provider Controls**: `seed`, `presence_penalty`,
   `frequency_penalty`, `user` (Chat/Responses/Gemini), `safetySettings` /
   `cachedContent` (Gemini), `previous_response_id` / `store` (Responses).
@@ -148,7 +169,7 @@ http.Handle("/v1/", g)
 ## Run the standalone server
 
 ```
-go run ./cmd/quadwire-gw -addr 127.0.0.1:8080 -upstream https://api.openai.com -proto chat -stats-path /debug/stats
+go run ./cmd/quadwire-gw -addr 127.0.0.1:8080 -upstream https://api.openai.com -proto chat -stats-path /debug/stats -metrics-path /metrics -guardrail-pii
 ```
 
 ## License

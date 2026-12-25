@@ -20,7 +20,7 @@ import (
 // transport chain, the IR — is internal; a caller configures and runs it.
 
 // Version is the SDK version.
-const Version = "0.6.0"
+const Version = "0.7.0"
 
 // defaultMaxBodyBytes caps incoming request bodies at 32 MiB.
 const defaultMaxBodyBytes int64 = 32 << 20
@@ -103,6 +103,16 @@ type Options struct {
 	Guardrails []Guardrail
 	// TraceHook observes request lifecycle start/finish for OTel/tracing.
 	TraceHook TraceHook
+	// RateLimitStore provides optional distributed RPM/TPM/session storage.
+	RateLimitStore RateLimitStore
+	// Cache enables exact deterministic non-stream response caching.
+	Cache ResponseCache
+	// SemanticCache enables prompt-text similarity response caching.
+	SemanticCache SemanticCache
+	// CacheTTL sets exact response cache expiration (defaults to 5m).
+	CacheTTL time.Duration
+	// KeyStore enables virtual API key auth, model allowlists, and USD budgets.
+	KeyStore KeyStore
 }
 
 // rtAdapter lifts an http.RoundTripper onto the internal chain interface.
@@ -125,9 +135,16 @@ type gatewayConfig struct {
 	shunner         *codexSocket
 	router          *candidateRouter
 	tpmWindows      map[string]*tpmWindow
+	tpmLimits       map[string]int
 	pricing         PricingTable
 	guardrails      []Guardrail
 	traceHook       TraceHook
+	store           RateLimitStore
+	cache           ResponseCache
+	semCache        SemanticCache
+	cacheTTL        time.Duration
+	keyStore        KeyStore
+	keyLimiter      *MemoryRateLimitStore
 }
 
 // Gateway is the runtime: the guard chain, the IR seam, and the attempt
@@ -189,8 +206,10 @@ func buildGatewayConfig(o Options, rt roundTripper, fallbackStall, fallbackShun 
 		windows[who] = newRPM(limit)
 	}
 	tpmWins := map[string]*tpmWindow{}
+	tpmLims := map[string]int{}
 	for who, limit := range o.TPMWindows {
 		tpmWins[who] = newTPM(limit)
+		tpmLims[who] = limit
 	}
 	cands := o.Candidates
 	if len(cands) == 0 {
@@ -213,6 +232,14 @@ func buildGatewayConfig(o Options, rt roundTripper, fallbackStall, fallbackShun 
 	if len(o.Guardrails) > 0 {
 		gs = append([]Guardrail(nil), o.Guardrails...)
 	}
+	cacheTTL := o.CacheTTL
+	if cacheTTL <= 0 {
+		cacheTTL = 5 * time.Minute
+	}
+	var keyLim *MemoryRateLimitStore
+	if o.KeyStore != nil && o.RateLimitStore == nil {
+		keyLim = NewMemoryRateLimitStore()
+	}
 	chain, shunner := newChainWithShun(windows, rt, stall, shunTick)
 	return &gatewayConfig{
 		base:            base,
@@ -227,9 +254,16 @@ func buildGatewayConfig(o Options, rt roundTripper, fallbackStall, fallbackShun 
 		shunner:         shunner,
 		router:          newCandidateRouter(cands),
 		tpmWindows:      tpmWins,
+		tpmLimits:       tpmLims,
 		pricing:         pricing,
 		guardrails:      gs,
 		traceHook:       o.TraceHook,
+		store:           o.RateLimitStore,
+		cache:           o.Cache,
+		semCache:        o.SemanticCache,
+		cacheTTL:        cacheTTL,
+		keyStore:        o.KeyStore,
+		keyLimiter:      keyLim,
 	}
 }
 

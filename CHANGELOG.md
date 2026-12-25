@@ -1,5 +1,63 @@
 # Changelog
 
+## v0.7.0: 2026-12-25
+
+- **Distributed Rate-Limit Store Interface (`store.go`)**: added `RateLimitStore`
+  interface (`AllowRPM`, `AllowTPM`, `AddTPM`, `AcquireSession`) and
+  `MemoryRateLimitStore`, wired via `Options.RateLimitStore`.
+- **Exact & Semantic Response Cache (`cache.go`)**: added `ResponseCache` /
+  `MemoryCache` (SHA-256 keyed LRU with TTL expiry) and `SemanticCache` hooks
+  for deterministic non-stream requests (`X-Quadwire-Cache: HIT|MISS`).
+- **Virtual Keys, Multi-Tenant Quotas & USD Budgets (`keys.go`)**: added
+  `VirtualKey`, `KeyStore`, and `MemoryKeyStore` supporting 401/403/402
+  enforcement, per-key RPM/TPM throttling, and automatic USD spend accrual.
+- **WebRTC Realtime Signaling (`realtime/webrtc.go`)**: added `WebRTCProxy`
+  handling `/v1/realtime/sessions` and `/v1/realtime/calls` SDP exchanges.
+- **Async Media Jobs IR (`media_jobs.go`)**: added `ParseMediaJob`,
+  `BuildMediaJob`, and `DecodeMediaJobStatus` across OpenAI, Volcengine Ark
+  (Seedance/Seedream), DashScope Wanx, and Gemini Veo. Bumped `Version` to
+  `"0.7.0"`.
+
+## v0.6.0: 2026-12-25
+
+- **Lock-Free Hot Config Reload (`api.go`, `forward.go`)**: moved mutable runtime
+  config into `atomic.Pointer[gatewayConfig]` and added `(g *Gateway) Reload(o)`.
+- **Pricing Engine (`pricing.go`, `stats.go`)**: added `ModelPrice`,
+  `PricingTable`, `DefaultPricingTable()`, and `CalculateCost()` with cache and
+  long-context multipliers feeding `Record.CostUSD` and `GatewayStats.TotalCostMicros`.
+- **Prometheus & Tracing (`metrics.go`)**: added `Gateway.PrometheusHandler()`,
+  lock-free **TTFT**, **TPOT**, and **E2E** histograms, and `TraceHook` lifecycle
+  spans.
+- **Guardrail Middleware (`middleware.go`, `forward.go`)**: added `Guardrail`
+  interface plus `NewPIIRedactGuardrail`, `NewPromptInjectionGuardrail`, and
+  `NewModelAllowlistGuardrail`; removed unused guard stubs.
+- **Realtime & CLI Polish (`realtime/`, `cmd/quadwire-gw`)**: added pricing cost
+  recording, `input_audio_buffer.clear`, `conversation.item.truncate`,
+  `turn_detection`, image frames, and `-metrics-path` / `-guardrail-pii` /
+  `-allow-models` CLI flags.
+
+## v0.5.0: 2026-12-25
+
+- **AWS Bedrock (`bedrock.go`)**: added pure-stdlib SigV4 signer (`signAWSv4`),
+  binary `application/vnd.amazon.eventstream` codec with CRC32 checks, and full
+  Converse IR translation (`PBedrock`).
+- **Google Vertex AI (`vertex.go`)**: added pure-stdlib Service Account RS256 JWT
+  OAuth2 token exchange and caching (`DialectVertex`), regional publisher URLs,
+  and Vertex Anthropic `rawPredict` body formatting.
+- **Unified Rerank & CountTokens (`rerank.go`, `forward.go`)**: added
+  `ParseRerank`/`BuildRerank`/`DecodeRerankResp`/`EncodeRerankResp` across
+  standard, DashScope, and Bedrock Rerank, plus `/v1/messages/count_tokens` <->
+  Gemini `:countTokens` translation and candidate failover on Embed, Rerank, and
+  idempotent passthrough.
+- **Extended Protocol Fields (`ir.go`, codecs)**: added Responses `background`/
+  `conversation`/`include`/`max_tool_calls`/`prompt`/`encrypted_content` and
+  `shell`/`apply_patch`/`mcp`/`image_generation`/`refusal` stream events;
+  Anthropic `mcp_servers`/`container`/`context_management`/`output_config.effort`,
+  extended 1h cache & feature auto-betas, and stream citations/MCP blocks;
+  Gemini `googleMaps`, `computerUse`, `mediaResolution`, `speechConfig`,
+  `retrievalConfig`, and `videoMetadata.fps`; plus Chat `prediction`,
+  `web_search_options`, `logit_bias`, `store`, and multi-choice capture.
+
 ## v0.4.0: 2026-12-24
 
 - **Multi-Upstream Router, Model Rewriting & Failover (`router.go`, `forward.go`, `api.go`)**:

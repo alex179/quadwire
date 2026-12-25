@@ -316,3 +316,42 @@ func TestRealtimeClearTruncateAndImageFrame(t *testing.T) {
 		t.Fatalf("image+text item mismatch: %s", imgFrames)
 	}
 }
+
+func TestWebRTCProxySessionsAndSDP(t *testing.T) {
+	var gotPath, gotCT, gotAuth, gotSDP string
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.RequestURI()
+		gotCT = r.Header.Get("Content-Type")
+		gotAuth = r.Header.Get("Authorization")
+		b := make([]byte, r.ContentLength)
+		_, _ = r.Body.Read(b)
+		gotSDP = string(b)
+		w.Header().Set("Content-Type", "application/sdp")
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte("v=0\r\no=- 2 2 IN IP4 127.0.0.1\r\n"))
+	}))
+	defer up.Close()
+
+	rtc := NewWebRTCProxy(Options{
+		BaseURL:        up.URL,
+		UpstreamAPIKey: "rtc-up-secret",
+	})
+	gw := httptest.NewServer(rtc)
+	defer gw.Close()
+
+	req, _ := http.NewRequest(http.MethodPost, gw.URL+"/v1/realtime/calls?model=gpt-realtime", strings.NewReader("v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\n"))
+	req.Header.Set("Content-Type", "application/sdp")
+	req.Header.Set("Authorization", "Bearer caller-secret")
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+
+	if res.StatusCode != http.StatusCreated {
+		t.Fatalf("webrtc calls status=%d", res.StatusCode)
+	}
+	if gotPath != "/v1/realtime/calls?model=gpt-realtime" || gotCT != "application/sdp" || gotAuth != "Bearer rtc-up-secret" || !strings.Contains(gotSDP, "v=0") {
+		t.Fatalf("webrtc proxy mismatch: path=%q ct=%q auth=%q sdp=%q", gotPath, gotCT, gotAuth, gotSDP)
+	}
+}
