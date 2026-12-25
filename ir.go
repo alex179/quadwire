@@ -105,6 +105,7 @@ type Part struct {
 	SignedBy     string // which API signed a thinking Part
 	Sealed       bool   // redacted_thinking / server tool: opaque, replayed as-is
 	SealedBy     string
+	EncryptedContent string          // Responses API encrypted reasoning content
 	ServerType   string          // builtin server tool/citation kind (e.g. "web_search", "server_tool_use")
 	ServerRaw    json.RawMessage // raw server block JSON for lossless same-vendor replay
 	Call         ToolCall
@@ -176,6 +177,21 @@ type Request struct {
 	Modalities         []string
 	AudioOutput        *AudioOutputConfig
 	AnthropicBetas     []string
+	Background         *bool
+	Conversation       string
+	Include            []string
+	MaxToolCalls       *int
+	PromptTemplate     json.RawMessage
+	MCPServers         json.RawMessage
+	Container          string
+	ContextManagement  json.RawMessage
+	MediaResolution    string
+	SpeechConfig       json.RawMessage
+	RetrievalConfig    json.RawMessage
+	Prediction         json.RawMessage
+	WebSearchOptions   json.RawMessage
+	LogitBias          json.RawMessage
+	GuardrailConfig    json.RawMessage
 	User               string
 	PreviousResponseID string
 	Store              *bool
@@ -217,22 +233,46 @@ type Usage struct {
 	Counted     bool
 }
 
+// RespChoice represents one choice when n > 1 is requested on Chat.
+type RespChoice struct {
+	Index    int
+	Text     string
+	Thinking string
+	Refusal  string
+	Finish   string
+	Calls    []ToolCall
+}
+
+// RespAudio represents synthesized audio returned on Chat message.audio.
+type RespAudio struct {
+	ID         string `json:"id,omitempty"`
+	Data       string `json:"data,omitempty"`
+	Transcript string `json:"transcript,omitempty"`
+	ExpiresAt  int64  `json:"expires_at,omitempty"`
+}
+
 // Resp is a whole (non-stream) reply in IR terms.
 type Resp struct {
 	Text         string
 	Thinking     string
+	Refusal      string
 	Calls        []ToolCall
+	Choices      []RespChoice
 	ServerBlocks []Part
+	Annotations  json.RawMessage
+	Audio        *RespAudio
+	Logprobs     json.RawMessage
 	Usage        Usage
 	Finish       string
 }
 
-// The four wire protocols.
+// The five wire protocols.
 const (
 	PChat      = "chat"
 	PAnthropic = "anthropic"
 	PGemini    = "gemini"
 	PResponses = "responses"
+	PBedrock   = "bedrock"
 )
 
 // ProtoOfPath names the protocol a request path speaks.
@@ -247,8 +287,22 @@ func ProtoOfPath(p string) string {
 	case (strings.HasPrefix(p, "/v1beta/") || strings.HasPrefix(p, "/v1/")) &&
 		(strings.HasSuffix(p, ":generateContent") || strings.HasSuffix(p, ":streamGenerateContent")):
 		return PGemini
+	case strings.Contains(p, "/model/") && (strings.HasSuffix(p, "/converse") || strings.HasSuffix(p, "/converse-stream")):
+		return PBedrock
 	}
 	return ""
+}
+
+func modelFromBedrockPath(p string) string {
+	idx := strings.Index(p, "/model/")
+	if idx < 0 {
+		return ""
+	}
+	rest := p[idx+len("/model/"):]
+	if slash := strings.IndexByte(rest, '/'); slash >= 0 {
+		return rest[:slash]
+	}
+	return rest
 }
 
 func isGeminiStreamPath(p string) bool {

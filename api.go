@@ -19,7 +19,7 @@ import (
 // transport chain, the IR — is internal; a caller configures and runs it.
 
 // Version is the SDK version.
-const Version = "0.4.0"
+const Version = "0.5.0"
 
 // defaultMaxBodyBytes caps incoming request bodies at 32 MiB.
 const defaultMaxBodyBytes int64 = 32 << 20
@@ -88,6 +88,12 @@ type Options struct {
 	// TPMWindows maps a provider key/account (candidate name or X-Quadwire-Who)
 	// to its rolling tokens-per-minute cap.
 	TPMWindows map[string]int
+	// Bedrock configures AWS IAM SigV4 credentials when routing to AWS Bedrock
+	// without explicit per-candidate configuration.
+	Bedrock *BedrockAuth
+	// Vertex configures Google Cloud Vertex AI credentials and regional routing
+	// when routing to Vertex AI without explicit per-candidate configuration.
+	Vertex *VertexAuth
 }
 
 // rtAdapter lifts an http.RoundTripper onto the internal chain interface.
@@ -178,6 +184,8 @@ func NewGateway(o Options) *Gateway {
 			Dialect: o.UpstreamDialect,
 			APIKey:  o.UpstreamAPIKey,
 			Headers: o.UpstreamHeaders,
+			Bedrock: o.Bedrock,
+			Vertex:  o.Vertex,
 		}}
 	}
 	chain, shunner := newChainWithShun(windows, rtAdapter{rt: rt}, o.Stall, o.ShunTick)
@@ -221,7 +229,7 @@ func (g *Gateway) buildHandler() http.Handler {
 		if r.Body != nil {
 			defer r.Body.Close()
 		}
-		if !isChatOrEmbedJSONRequest(r) {
+		if !isGatewayJSONRequest(r) {
 			g.serveHTTPPassthrough(w, r)
 			return
 		}
@@ -251,6 +259,14 @@ func (g *Gateway) buildHandler() http.Handler {
 		}
 		if isEmbedPath(r.URL.Path) {
 			g.serveEmbed(w, r, body)
+			return
+		}
+		if isRerankPath(r.URL.Path) {
+			g.serveRerank(w, r, body)
+			return
+		}
+		if isCountTokensPath(r.URL.Path) {
+			g.serveCountTokens(w, r, body)
 			return
 		}
 		g.serve(w, r, body)

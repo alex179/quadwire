@@ -35,6 +35,8 @@ func Parse(proto string, body []byte) (*Request, error) {
 		return parseGemini(body)
 	case PResponses:
 		return parseResponses(body)
+	case PBedrock:
+		return parseBedrock(body)
 	}
 	return nil, errProto
 }
@@ -59,6 +61,8 @@ func BuildWithDialect(proto, dialect string, r *Request) ([]byte, error) {
 		return buildGemini(r)
 	case PResponses:
 		return buildResponsesWithDialect(r, dialect)
+	case PBedrock:
+		return buildBedrock(r)
 	}
 	return nil, errProto
 }
@@ -83,6 +87,8 @@ func newStreamDecoder(proto string) (streamDecoder, error) {
 		return newGeminiStreamDecoder(), nil
 	case PResponses:
 		return newResponsesStreamDecoder(), nil
+	case PBedrock:
+		return newBedrockStreamDecoder(), nil
 	}
 	return nil, errProto
 }
@@ -97,6 +103,8 @@ func newStreamEncoder(proto string) (streamEncoder, error) {
 		return newGeminiStreamEncoder(), nil
 	case PResponses:
 		return newResponsesStreamEncoder(), nil
+	case PBedrock:
+		return newBedrockStreamEncoder(), nil
 	}
 	return nil, errProto
 }
@@ -106,6 +114,26 @@ func DecodeStream(proto string, data []byte) ([]Delta, error) {
 	dec, err := newStreamDecoder(proto)
 	if err != nil {
 		return nil, err
+	}
+	if proto == PBedrock {
+		br := bytes.NewReader(data)
+		var ds []Delta
+		for {
+			f, ferr := readEventStreamFrame(br)
+			if ferr != nil {
+				if errors.Is(ferr, io.EOF) {
+					break
+				}
+				return ds, ferr
+			}
+			chunk, cerr := dec.Feed(f.Headers[":event-type"], f.Payload)
+			if cerr != nil {
+				return ds, cerr
+			}
+			ds = append(ds, chunk...)
+		}
+		ds = append(ds, dec.Flush()...)
+		return ds, nil
 	}
 	sc := newSSEScanner(bytes.NewReader(data))
 	defer sc.Close()
@@ -166,8 +194,6 @@ func TranslateStream(srcProto, dstProto string, src io.Reader, dst io.Writer) (*
 		return nil, err
 	}
 	fl, _ := dst.(http.Flusher)
-	sc := newSSEScanner(src)
-	defer sc.Close()
 	var usage *Usage
 	emit := func(d Delta) error {
 		if d.Usage != nil {
@@ -187,21 +213,44 @@ func TranslateStream(srcProto, dstProto string, src io.Reader, dst io.Writer) (*
 		}
 		return nil
 	}
-	for {
-		ev, payload, ok, serr := sc.Next()
-		if serr != nil {
-			return usage, serr
+	if srcProto == PBedrock {
+		for {
+			f, ferr := readEventStreamFrame(src)
+			if ferr != nil {
+				if errors.Is(ferr, io.EOF) {
+					break
+				}
+				return usage, ferr
+			}
+			ds, derr := dec.Feed(f.Headers[":event-type"], f.Payload)
+			if derr != nil {
+				return usage, derr
+			}
+			for _, d := range ds {
+				if err := emit(d); err != nil {
+					return usage, err
+				}
+			}
 		}
-		if !ok {
-			break
-		}
-		ds, ferr := dec.Feed(ev, payload)
-		if ferr != nil {
-			return usage, ferr
-		}
-		for _, d := range ds {
-			if err := emit(d); err != nil {
-				return usage, err
+	} else {
+		sc := newSSEScanner(src)
+		defer sc.Close()
+		for {
+			ev, payload, ok, serr := sc.Next()
+			if serr != nil {
+				return usage, serr
+			}
+			if !ok {
+				break
+			}
+			ds, ferr := dec.Feed(ev, payload)
+			if ferr != nil {
+				return usage, ferr
+			}
+			for _, d := range ds {
+				if err := emit(d); err != nil {
+					return usage, err
+				}
 			}
 		}
 	}
@@ -242,8 +291,12 @@ func DecodeWhole(proto string, body []byte) (*Resp, error) {
 		}
 		ch := c.Choices[0]
 		resp.Finish = normFinish(ch.FinishReason)
+		resp.Logprobs = ch.Logprobs
 		if ch.Message != nil {
 			resp.Text = cwContentText(ch.Message.Content)
+			resp.Refusal = ch.Message.Refusal
+			resp.Annotations = ch.Message.Annotations
+			resp.Audio = ch.Message.Audio
 			resp.Thinking = ch.Message.ReasoningContent
 			if resp.Thinking == "" {
 				resp.Thinking = ch.Message.Reasoning
@@ -259,6 +312,23 @@ func DecodeWhole(proto string, body []byte) (*Resp, error) {
 				if tc.Function != nil {
 					resp.Calls = append(resp.Calls, ToolCall{ID: tc.ID, Name: tc.Function.Name, Arguments: tc.Function.Arguments})
 				}
+			}
+		}
+		if len(c.Choices) > 1 {
+			resp.Choices = make([]RespChoice, 0, len(c.Choices))
+			for _, choice := range c.Choices {
+				rc := RespChoice{Index: choice.Index, Finish: normFinish(choice.FinishReason)}
+				if choice.Message != nil {
+					rc.Text = cwContentText(choice.Message.Content)
+					rc.Refusal = choice.Message.Refusal
+					rc.Thinking = choice.Message.ReasoningContent
+					for _, tc := range choice.Message.ToolCalls {
+						if tc.Function != nil {
+							rc.Calls = append(rc.Calls, ToolCall{ID: tc.ID, Name: tc.Function.Name, Arguments: tc.Function.Arguments})
+						}
+					}
+				}
+				resp.Choices = append(resp.Choices, rc)
 			}
 		}
 		return resp, nil
@@ -384,6 +454,8 @@ func DecodeWhole(proto string, body []byte) (*Resp, error) {
 		return resp, nil
 	case PResponses:
 		return decodeResponsesWhole(body)
+	case PBedrock:
+		return decodeBedrockWhole(body)
 	}
 	return nil, errProto
 }
@@ -521,6 +593,8 @@ func EncodeWhole(proto string, resp *Resp) ([]byte, error) {
 			Usage:  u,
 		}
 		return json.Marshal(out)
+	case PBedrock:
+		return encodeBedrockWhole(resp)
 	}
 	return nil, errProto
 }
@@ -822,7 +896,7 @@ func (s *usageSniffer) Finish() *Usage {
 // Sniff extracts usage from raw wire stream bytes without parsing the full request.
 func Sniff(proto string, b []byte) *Usage {
 	switch proto {
-	case PChat, PAnthropic, PGemini, PResponses:
+	case PChat, PAnthropic, PGemini, PResponses, PBedrock:
 	default:
 		return nil
 	}
@@ -1563,10 +1637,17 @@ func normBuiltinToolType(raw string) string {
 		return "web_search"
 	case raw == "code_interpreter" || raw == "codeExecution" || raw == "code_execution":
 		return "code_interpreter"
-	case raw == "urlContext" || raw == "url_context":
+	case raw == "urlContext" || raw == "url_context" || raw == "web_fetch":
+		if raw == "web_fetch" {
+			return "web_fetch"
+		}
 		return "url_context"
-	case raw == "file_search" || raw == "mcp":
+	case raw == "googleMaps" || raw == "google_maps":
+		return "google_maps"
+	case raw == "file_search" || raw == "mcp" || raw == "shell" || raw == "apply_patch" || raw == "image_generation":
 		return raw
+	case strings.HasPrefix(raw, "web_fetch"):
+		return "web_fetch"
 	case strings.HasPrefix(raw, "bash"):
 		return "bash"
 	case strings.HasPrefix(raw, "text_editor") || strings.HasPrefix(raw, "str_replace"):

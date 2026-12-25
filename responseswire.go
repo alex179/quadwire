@@ -54,14 +54,15 @@ func (t *rParseTool) UnmarshalJSON(data []byte) error {
 }
 
 type rItem struct {
-	Type      string          `json:"type"`
-	Role      string          `json:"role,omitempty"`
-	Content   json.RawMessage `json:"content,omitempty"`
-	CallID    string          `json:"call_id,omitempty"`
-	Name      string          `json:"name,omitempty"`
-	Arguments string          `json:"arguments,omitempty"`
-	Output    string          `json:"output,omitempty"`
-	Summary   []rSummaryPart  `json:"summary,omitempty"`
+	Type             string          `json:"type"`
+	Role             string          `json:"role,omitempty"`
+	Content          json.RawMessage `json:"content,omitempty"`
+	CallID           string          `json:"call_id,omitempty"`
+	Name             string          `json:"name,omitempty"`
+	Arguments        string          `json:"arguments,omitempty"`
+	Output           string          `json:"output,omitempty"`
+	EncryptedContent string          `json:"encrypted_content,omitempty"`
+	Summary          []rSummaryPart  `json:"summary,omitempty"`
 }
 
 type rReasoningCfg struct {
@@ -70,15 +71,15 @@ type rReasoningCfg struct {
 }
 
 type rReq struct {
-	Model             string          `json:"model"`
-	Instructions      string          `json:"instructions,omitempty"`
-	ParallelToolCalls *bool           `json:"parallel_tool_calls,omitempty"`
-	Truncation        string          `json:"truncation,omitempty"`
-	Temperature       *float64        `json:"temperature,omitempty"`
-	TopP              *float64        `json:"top_p,omitempty"`
-	Metadata          json.RawMessage `json:"metadata,omitempty"`
-	Reasoning         *rReasoningCfg  `json:"reasoning,omitempty"`
-	Text              *struct {
+	Model              string          `json:"model"`
+	Instructions       string          `json:"instructions,omitempty"`
+	ParallelToolCalls  *bool           `json:"parallel_tool_calls,omitempty"`
+	Truncation         string          `json:"truncation,omitempty"`
+	Temperature        *float64        `json:"temperature,omitempty"`
+	TopP               *float64        `json:"top_p,omitempty"`
+	Metadata           json.RawMessage `json:"metadata,omitempty"`
+	Reasoning          *rReasoningCfg  `json:"reasoning,omitempty"`
+	Text               *struct {
 		Format    json.RawMessage `json:"format,omitempty"`
 		Verbosity string          `json:"verbosity,omitempty"`
 	} `json:"text,omitempty"`
@@ -88,6 +89,14 @@ type rReq struct {
 	MaxOutputTokens    *int            `json:"max_output_tokens,omitempty"`
 	PreviousResponseID string          `json:"previous_response_id,omitempty"`
 	Store              *bool           `json:"store,omitempty"`
+	Background         *bool           `json:"background,omitempty"`
+	Conversation       string          `json:"conversation,omitempty"`
+	Include            []string        `json:"include,omitempty"`
+	MaxToolCalls       *int            `json:"max_tool_calls,omitempty"`
+	Prompt             json.RawMessage `json:"prompt,omitempty"`
+	ServiceTier        string          `json:"service_tier,omitempty"`
+	PromptCacheKey     string          `json:"prompt_cache_key,omitempty"`
+	TopLogprobs        *int            `json:"top_logprobs,omitempty"`
 	User               string          `json:"user,omitempty"`
 	Stream             bool            `json:"stream,omitempty"`
 }
@@ -177,14 +186,15 @@ func (c *rParseContent) UnmarshalJSON(data []byte) error {
 }
 
 type rParseItem struct {
-	Type      string         `json:"type"`
-	Role      string         `json:"role,omitempty"`
-	Content   rParseContent  `json:"content,omitempty"`
-	CallID    string         `json:"call_id,omitempty"`
-	Name      string         `json:"name,omitempty"`
-	Arguments string         `json:"arguments,omitempty"`
-	Output    string         `json:"output,omitempty"`
-	Summary   []rSummaryPart `json:"summary,omitempty"`
+	Type             string         `json:"type"`
+	Role             string         `json:"role,omitempty"`
+	Content          rParseContent  `json:"content,omitempty"`
+	CallID           string         `json:"call_id,omitempty"`
+	Name             string         `json:"name,omitempty"`
+	Arguments        string         `json:"arguments,omitempty"`
+	Output           string         `json:"output,omitempty"`
+	EncryptedContent string         `json:"encrypted_content,omitempty"`
+	Summary          []rSummaryPart `json:"summary,omitempty"`
 }
 
 type rParseInput struct {
@@ -204,27 +214,53 @@ func (in *rParseInput) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+type rConversation string
+
+func (c *rConversation) UnmarshalJSON(data []byte) error {
+	switch firstNonSpace(data) {
+	case '"':
+		return json.Unmarshal(data, (*string)(c))
+	case '{':
+		var obj struct {
+			ID string `json:"id"`
+		}
+		if err := json.Unmarshal(data, &obj); err != nil {
+			return err
+		}
+		*c = rConversation(obj.ID)
+	}
+	return nil
+}
+
 type rParseReq struct {
-	Model             string          `json:"model"`
-	Instructions      string          `json:"instructions,omitempty"`
-	ParallelToolCalls *bool           `json:"parallel_tool_calls,omitempty"`
-	Truncation        string          `json:"truncation,omitempty"`
-	Temperature       *float64        `json:"temperature,omitempty"`
-	TopP              *float64        `json:"top_p,omitempty"`
-	Metadata          json.RawMessage `json:"metadata,omitempty"`
-	Reasoning         *rReasoningCfg  `json:"reasoning,omitempty"`
-	Text              *struct {
+	Model              string          `json:"model"`
+	Instructions       string          `json:"instructions,omitempty"`
+	ParallelToolCalls  *bool           `json:"parallel_tool_calls,omitempty"`
+	Truncation         string          `json:"truncation,omitempty"`
+	Temperature        *float64        `json:"temperature,omitempty"`
+	TopP               *float64        `json:"top_p,omitempty"`
+	Metadata           json.RawMessage `json:"metadata,omitempty"`
+	Reasoning          *rReasoningCfg  `json:"reasoning,omitempty"`
+	Text               *struct {
 		Format    json.RawMessage `json:"format,omitempty"`
 		Verbosity string          `json:"verbosity,omitempty"`
 	} `json:"text,omitempty"`
-	Input              rParseInput  `json:"input"`
-	Tools              []rParseTool `json:"tools,omitempty"`
-	ToolChoice         any         `json:"tool_choice,omitempty"`
-	MaxOutputTokens    *int        `json:"max_output_tokens,omitempty"`
-	PreviousResponseID string      `json:"previous_response_id,omitempty"`
-	Store              *bool       `json:"store,omitempty"`
-	User               string      `json:"user,omitempty"`
-	Stream             bool        `json:"stream,omitempty"`
+	Input              rParseInput     `json:"input"`
+	Tools              []rParseTool    `json:"tools,omitempty"`
+	ToolChoice         any             `json:"tool_choice,omitempty"`
+	MaxOutputTokens    *int            `json:"max_output_tokens,omitempty"`
+	PreviousResponseID string          `json:"previous_response_id,omitempty"`
+	Store              *bool           `json:"store,omitempty"`
+	Background         *bool           `json:"background,omitempty"`
+	Conversation       rConversation   `json:"conversation,omitempty"`
+	Include            []string        `json:"include,omitempty"`
+	MaxToolCalls       *int            `json:"max_tool_calls,omitempty"`
+	Prompt             json.RawMessage `json:"prompt,omitempty"`
+	ServiceTier        string          `json:"service_tier,omitempty"`
+	PromptCacheKey     string          `json:"prompt_cache_key,omitempty"`
+	TopLogprobs        *int            `json:"top_logprobs,omitempty"`
+	User               string          `json:"user,omitempty"`
+	Stream             bool            `json:"stream,omitempty"`
 }
 
 type rUsageDetails struct {
@@ -329,6 +365,14 @@ func parseResponses(body []byte) (*Request, error) {
 		ToolChoice:         r.ToolChoice,
 		PreviousResponseID: r.PreviousResponseID,
 		Store:              r.Store,
+		Background:         r.Background,
+		Conversation:       string(r.Conversation),
+		Include:            r.Include,
+		MaxToolCalls:       r.MaxToolCalls,
+		PromptTemplate:     r.Prompt,
+		ServiceTier:        r.ServiceTier,
+		CacheKey:           r.PromptCacheKey,
+		TopLogprobs:        r.TopLogprobs,
 		User:               r.User,
 	}
 	if r.Reasoning != nil {
@@ -394,7 +438,7 @@ func parseResponses(body []byte) (*Request, error) {
 				}
 				sb.WriteString(sp.Text)
 			}
-			req.Messages = append(req.Messages, Message{Role: "assistant", Parts: []Part{{Kind: KThinking, Text: sb.String(), SignedBy: PResponses}}})
+			req.Messages = append(req.Messages, Message{Role: "assistant", Parts: []Part{{Kind: KThinking, Text: sb.String(), EncryptedContent: it.EncryptedContent, SignedBy: PResponses}}})
 		}
 	}
 	return req, nil
@@ -764,6 +808,18 @@ func buildResponsesWithDialect(r *Request, dialect string) ([]byte, error) {
 				}
 				emittedTools++
 				buf = append(buf, `{"type":"file_search"}`...)
+			case "shell", "apply_patch", "image_generation", "computer", "mcp":
+				if emittedTools > 0 {
+					buf = append(buf, ',')
+				}
+				emittedTools++
+				emitTyp := normBuiltinToolType(tt)
+				if emitTyp == "computer" {
+					emitTyp = "computer_use_preview"
+				}
+				buf = append(buf, `{"type":`...)
+				buf = appendJSONString(buf, emitTyp)
+				buf = append(buf, '}')
 			}
 		}
 		if emittedTools == 0 {
@@ -796,6 +852,30 @@ func buildResponsesWithDialect(r *Request, dialect string) ([]byte, error) {
 		buf = appendJSONStringField(buf, "previous_response_id", r.PreviousResponseID, &first)
 	}
 	buf = appendJSONBoolField(buf, "store", r.Store, &first)
+	buf = appendJSONBoolField(buf, "background", r.Background, &first)
+	if r.Conversation != "" {
+		buf = appendJSONStringField(buf, "conversation", r.Conversation, &first)
+	}
+	if len(r.Include) > 0 {
+		buf = appendJSONFieldKey(buf, "include", &first)
+		buf = append(buf, '[')
+		for i, inc := range r.Include {
+			if i > 0 {
+				buf = append(buf, ',')
+			}
+			buf = appendJSONString(buf, inc)
+		}
+		buf = append(buf, ']')
+	}
+	buf = appendJSONIntField(buf, "max_tool_calls", r.MaxToolCalls, &first)
+	buf = appendJSONRawField(buf, "prompt", r.PromptTemplate, &first)
+	if r.ServiceTier != "" {
+		buf = appendJSONStringField(buf, "service_tier", r.ServiceTier, &first)
+	}
+	if r.CacheKey != "" {
+		buf = appendJSONStringField(buf, "prompt_cache_key", r.CacheKey, &first)
+	}
+	buf = appendJSONIntField(buf, "top_logprobs", r.TopLogprobs, &first)
 	if r.User != "" {
 		buf = appendJSONStringField(buf, "user", r.User, &first)
 	}
@@ -829,8 +909,15 @@ func (d *responsesStreamDecoder) Feed(_ string, data []byte) ([]Delta, error) {
 		}
 	case "response.output_text.delta":
 		d.ds = append(d.ds, Delta{Kind: KText, Text: ev.Delta})
-	case "response.reasoning_summary_text.delta":
+	case "response.refusal.delta":
+		d.ds = append(d.ds, Delta{Kind: KText, Text: ev.Delta})
+	case "response.reasoning_summary_text.delta", "response.reasoning_text.delta":
 		d.ds = append(d.ds, Delta{Kind: KThinking, Text: ev.Delta})
+	case "response.output_text.annotation.added":
+		d.ds = append(d.ds, Delta{Kind: KServerBlock, SignedBy: PResponses, ServerType: "annotation", ServerRaw: append([]byte(nil), data...)})
+	case "response.web_search_call.completed", "response.code_interpreter_call.completed",
+		"response.mcp_call.completed", "response.image_generation_call.completed":
+		d.ds = append(d.ds, Delta{Kind: KServerBlock, SignedBy: PResponses, ServerType: ev.Type, ServerRaw: append([]byte(nil), data...)})
 	case "response.function_call_arguments.delta":
 		tc := d.toolAt[ev.OutputIndex]
 		d.ds = append(d.ds, Delta{Kind: KToolCall, ToolIndex: ev.OutputIndex, ToolID: tc.ID, ToolName: tc.Name, ArgsDelta: ev.Delta})
@@ -1298,6 +1385,26 @@ func decodeResponsesWhole(body []byte) (*Resp, error) {
 		switch it.Type {
 		case "message":
 			textBuf.WriteString(cwContentText(it.Content))
+			var parts []struct {
+				Type        string          `json:"type"`
+				Refusal     string          `json:"refusal,omitempty"`
+				Text        string          `json:"text,omitempty"`
+				Annotations json.RawMessage `json:"annotations,omitempty"`
+			}
+			if json.Unmarshal(it.Content, &parts) == nil {
+				for _, p := range parts {
+					if p.Type == "refusal" {
+						if p.Refusal != "" {
+							resp.Refusal += p.Refusal
+						} else {
+							resp.Refusal += p.Text
+						}
+					}
+					if len(p.Annotations) > 0 && string(p.Annotations) != "[]" {
+						resp.Annotations = p.Annotations
+					}
+				}
+			}
 		case "reasoning":
 			for _, sp := range it.Summary {
 				if thinkBuf.Len() > 0 && sp.Text != "" {
@@ -1307,6 +1414,15 @@ func decodeResponsesWhole(body []byte) (*Resp, error) {
 			}
 		case "function_call":
 			resp.Calls = append(resp.Calls, ToolCall{ID: it.CallID, Name: it.Name, Arguments: it.Arguments})
+		case "web_search_call", "code_interpreter_call", "mcp_call", "image_generation_call":
+			raw, _ := json.Marshal(it)
+			resp.ServerBlocks = append(resp.ServerBlocks, Part{
+				Kind:       KServerBlock,
+				Sealed:     true,
+				SealedBy:   PResponses,
+				ServerType: it.Type,
+				ServerRaw:  raw,
+			})
 		}
 	}
 	resp.Text = textBuf.String()

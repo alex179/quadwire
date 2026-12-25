@@ -21,6 +21,8 @@ const (
 	DialectHunyuan   = "hunyuan"
 	DialectStepFun   = "stepfun"
 	DialectAzure     = "azure"
+	DialectBedrock   = "bedrock"
+	DialectVertex    = "vertex"
 )
 
 // DialectProfile describes wire-level differences for a resolved upstream dialect.
@@ -100,6 +102,20 @@ func dialectProfileOf(dialect string) DialectProfile {
 			ThinkingMode:  "effort",
 			WebSearchMode: "tool_web_search",
 		}
+	case DialectBedrock:
+		return DialectProfile{
+			Name:          DialectBedrock,
+			UseMaxTokens:  true,
+			ThinkingMode:  "effort",
+			WebSearchMode: "none",
+		}
+	case DialectVertex:
+		return DialectProfile{
+			Name:          DialectVertex,
+			UseMaxTokens:  false,
+			ThinkingMode:  "effort",
+			WebSearchMode: "tool_web_search",
+		}
 	default:
 		return DialectProfile{
 			Name:          DialectOpenAI,
@@ -134,9 +150,13 @@ func InferDialect(baseURL, model string) string {
 			return DialectStepFun
 		case strings.Contains(hostPath, ".openai.azure.com") || strings.Contains(hostPath, ".cognitiveservices.azure.com"):
 			return DialectAzure
+		case strings.Contains(hostPath, "bedrock-runtime.") || strings.Contains(hostPath, ".bedrock."):
+			return DialectBedrock
+		case strings.Contains(hostPath, "aiplatform.googleapis.com"):
+			return DialectVertex
 		case strings.Contains(hostPath, "anthropic"):
 			return DialectAnthropic
-		case strings.Contains(hostPath, "generativelanguage.googleapis") || strings.Contains(hostPath, "aiplatform.googleapis"):
+		case strings.Contains(hostPath, "generativelanguage.googleapis"):
 			return DialectGemini
 		}
 	}

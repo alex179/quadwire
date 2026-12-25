@@ -23,6 +23,10 @@ type Candidate struct {
 	Priority   int
 	Weight     int
 	APIVersion string
+	Bedrock    *BedrockAuth
+	Vertex     *VertexAuth
+
+	vertexTok *vertexTokenProvider
 }
 
 func normalizeCandidate(c Candidate) *Candidate {
@@ -56,6 +60,20 @@ func normalizeCandidate(c Candidate) *Candidate {
 		cp.ModelMap = make(map[string]string, len(c.ModelMap))
 		for k, v := range c.ModelMap {
 			cp.ModelMap[k] = v
+		}
+	}
+	if c.Bedrock != nil {
+		bCopy := *c.Bedrock
+		cp.Bedrock = &bCopy
+	}
+	if c.Vertex != nil {
+		vCopy := *c.Vertex
+		if len(c.Vertex.CredentialsJSON) > 0 {
+			vCopy.CredentialsJSON = append([]byte(nil), c.Vertex.CredentialsJSON...)
+		}
+		cp.Vertex = &vCopy
+		if prov, err := newVertexTokenProvider(&vCopy); err == nil {
+			cp.vertexTok = prov
 		}
 	}
 	return &cp

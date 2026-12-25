@@ -66,9 +66,15 @@ type aReq struct {
 	TopK          *int            `json:"top_k,omitempty"`
 	OutputConfig  *struct {
 		Format json.RawMessage `json:"format,omitempty"`
+		Effort string          `json:"effort,omitempty"`
 	} `json:"output_config,omitempty"`
-	Speed  string `json:"speed,omitempty"`
-	Stream bool   `json:"stream,omitempty"`
+	MCPServers        json.RawMessage `json:"mcp_servers,omitempty"`
+	Container         string          `json:"container,omitempty"`
+	Metadata          json.RawMessage `json:"metadata,omitempty"`
+	ServiceTier       string          `json:"service_tier,omitempty"`
+	ContextManagement json.RawMessage `json:"context_management,omitempty"`
+	Speed             string          `json:"speed,omitempty"`
+	Stream            bool            `json:"stream,omitempty"`
 }
 
 // Single-pass parse structs used by parseAnthropic to avoid intermediate json.RawMessage copies.
@@ -180,9 +186,15 @@ type aParseReq struct {
 	TopK          *int            `json:"top_k,omitempty"`
 	OutputConfig  *struct {
 		Format json.RawMessage `json:"format,omitempty"`
+		Effort string          `json:"effort,omitempty"`
 	} `json:"output_config,omitempty"`
-	Speed  string `json:"speed,omitempty"`
-	Stream bool   `json:"stream,omitempty"`
+	MCPServers        json.RawMessage `json:"mcp_servers,omitempty"`
+	Container         string          `json:"container,omitempty"`
+	Metadata          json.RawMessage `json:"metadata,omitempty"`
+	ServiceTier       string          `json:"service_tier,omitempty"`
+	ContextManagement json.RawMessage `json:"context_management,omitempty"`
+	Speed             string          `json:"speed,omitempty"`
+	Stream            bool            `json:"stream,omitempty"`
 }
 
 type aUsage struct {
@@ -251,16 +263,24 @@ func parseAnthropic(body []byte) (*Request, error) {
 	req := &Request{
 		Model:       r.Model,
 		Stream:      r.Stream,
-		MaxTokens:   r.MaxTokens,
-		Stop:        r.StopSequences,
-		Temperature: r.Temperature,
-		TopP:        r.TopP,
-		TopK:        r.TopK,
-		Speed:       r.Speed,
-		ToolChoice:  r.ToolChoice,
+		MaxTokens:         r.MaxTokens,
+		Stop:              r.StopSequences,
+		Temperature:       r.Temperature,
+		TopP:              r.TopP,
+		TopK:              r.TopK,
+		MCPServers:        r.MCPServers,
+		Container:         r.Container,
+		Metadata:          r.Metadata,
+		ServiceTier:       r.ServiceTier,
+		ContextManagement: r.ContextManagement,
+		Speed:             r.Speed,
+		ToolChoice:        r.ToolChoice,
 	}
 	if r.OutputConfig != nil {
 		req.OutputFormat = r.OutputConfig.Format
+		if r.OutputConfig.Effort != "" {
+			req.Reasoning = r.OutputConfig.Effort
+		}
 	}
 	if r.Thinking != nil {
 		req.ThinkingBudget = r.Thinking.BudgetTokens
@@ -781,12 +801,29 @@ func buildAnthropic(r *Request) ([]byte, error) {
 		return nil, err
 	}
 	buf = appendJSONIntField(buf, "top_k", r.TopK, &first)
-	if fmtJSON := buildAnthropicOutputFormat(r); len(fmtJSON) > 0 && json.Valid(bytes.TrimSpace(fmtJSON)) {
+	fmtJSON := bytes.TrimSpace(buildAnthropicOutputFormat(r))
+	if (len(fmtJSON) > 0 && json.Valid(fmtJSON)) || r.Reasoning != "" {
 		buf = appendJSONFieldKey(buf, "output_config", &first)
-		buf = append(buf, `{"format":`...)
-		buf = append(buf, bytes.TrimSpace(fmtJSON)...)
+		buf = append(buf, '{')
+		ocFirst := true
+		if len(fmtJSON) > 0 && json.Valid(fmtJSON) {
+			buf = appendJSONFieldKey(buf, "format", &ocFirst)
+			buf = append(buf, fmtJSON...)
+		}
+		if r.Reasoning != "" {
+			buf = appendJSONStringField(buf, "effort", r.Reasoning, &ocFirst)
+		}
 		buf = append(buf, '}')
 	}
+	buf = appendJSONRawField(buf, "mcp_servers", r.MCPServers, &first)
+	if r.Container != "" {
+		buf = appendJSONStringField(buf, "container", r.Container, &first)
+	}
+	buf = appendJSONRawField(buf, "metadata", r.Metadata, &first)
+	if r.ServiceTier != "" {
+		buf = appendJSONStringField(buf, "service_tier", r.ServiceTier, &first)
+	}
+	buf = appendJSONRawField(buf, "context_management", r.ContextManagement, &first)
 	if r.Speed != "" {
 		buf = appendJSONStringField(buf, "speed", r.Speed, &first)
 	}
@@ -820,22 +857,40 @@ func anthropicAutoBetas(r *Request) []string {
 	for _, p := range r.System {
 		if len(p.CacheControl) > 0 {
 			add("prompt-caching-2024-07-31")
-			break
+			if bytes.Contains(p.CacheControl, []byte(`"1h"`)) {
+				add("extended-cache-ttl-2025-04-11")
+			}
 		}
 	}
 	for _, t := range r.Tools {
 		if len(t.CacheControl) > 0 {
 			add("prompt-caching-2024-07-31")
-			break
+			if bytes.Contains(t.CacheControl, []byte(`"1h"`)) {
+				add("extended-cache-ttl-2025-04-11")
+			}
 		}
+		if normBuiltinToolType(t.Type) == "code_interpreter" {
+			add("code-execution-2025-05-22")
+		}
+	}
+	if len(bytes.TrimSpace(r.MCPServers)) > 0 {
+		add("mcp-client-2025-04-04")
 	}
 	for _, m := range r.Messages {
 		for _, p := range m.Parts {
 			if len(p.CacheControl) > 0 {
 				add("prompt-caching-2024-07-31")
+				if bytes.Contains(p.CacheControl, []byte(`"1h"`)) {
+					add("extended-cache-ttl-2025-04-11")
+				}
 			}
-			if p.Kind == KMedia && p.Media != nil && (p.Media.MediaType == "document" || strings.Contains(strings.ToLower(p.Media.MimeType), "pdf")) {
-				add("pdfs-2024-09-25")
+			if p.Kind == KMedia && p.Media != nil {
+				if p.Media.MediaType == "document" || strings.Contains(strings.ToLower(p.Media.MimeType), "pdf") {
+					add("pdfs-2024-09-25")
+				}
+				if p.Media.FileID != "" {
+					add("files-api-2025-04-14")
+				}
 			}
 		}
 	}
@@ -880,7 +935,8 @@ func (d *anthropicStreamDecoder) Feed(event string, data []byte) ([]Delta, error
 			case "tool_use":
 				d.toolAt[ev.Index] = ToolCall{ID: ev.ContentBlock.ID, Name: ev.ContentBlock.Name}
 				d.toolEmitted[ev.Index] = false
-			case "server_tool_use", "web_search_tool_result":
+			case "server_tool_use", "web_search_tool_result", "web_fetch_tool_result",
+				"code_execution_tool_result", "mcp_tool_use", "mcp_tool_result":
 				d.ds = append(d.ds, Delta{
 					Kind:       KServerBlock,
 					SignedBy:   PAnthropic,
@@ -898,6 +954,8 @@ func (d *anthropicStreamDecoder) Feed(event string, data []byte) ([]Delta, error
 				d.ds = append(d.ds, Delta{Kind: KThinking, Text: ev.Delta.Thinking})
 			case "signature_delta":
 				d.ds = append(d.ds, Delta{Kind: KThinking, SignatureDelta: ev.Delta.Signature, SignedBy: PAnthropic})
+			case "citations_delta":
+				d.ds = append(d.ds, Delta{Kind: KServerBlock, SignedBy: PAnthropic, ServerType: "citations", ServerRaw: append([]byte(nil), data...)})
 			case "input_json_delta":
 				tc := d.toolAt[ev.Index]
 				d.toolEmitted[ev.Index] = true

@@ -234,7 +234,9 @@ func upstreamURLForCandidate(c *Candidate, proto, clientPath, rawQuery, model st
 		apiVer = c.APIVersion
 	}
 	trimmedBase := strings.TrimRight(base, "/")
-	if ResolveDialect(dialect, trimmedBase, model) == DialectAzure {
+	resolvedDialect := ResolveDialect(dialect, trimmedBase, model)
+	switch resolvedDialect {
+	case DialectAzure:
 		ver := azureAPIVersion(apiVer, rawQuery)
 		switch proto {
 		case PChat:
@@ -248,6 +250,27 @@ func upstreamURLForCandidate(c *Candidate, proto, clientPath, rawQuery, model st
 			return trimmedBase + "/openai/deployments/" + url.PathEscape(dep) + "/chat/completions?api-version=" + url.QueryEscape(ver)
 		case PResponses:
 			return trimmedBase + "/openai/v1/responses?api-version=" + url.QueryEscape(ver)
+		}
+	case DialectBedrock:
+		if proto == PBedrock || strings.Contains(trimmedBase, "bedrock") {
+			dep := model
+			if dep == "" {
+				dep = "anthropic.claude-3-5-sonnet-20241022-v2:0"
+			}
+			suffix := "/converse"
+			if stream {
+				suffix = "/converse-stream"
+			}
+			return trimmedBase + "/model/" + url.PathEscape(dep) + suffix
+		}
+	case DialectVertex:
+		proj, loc := "", ""
+		if c != nil && c.Vertex != nil {
+			proj = c.Vertex.ProjectID
+			loc = c.Vertex.Location
+		}
+		if proto == PGemini || proto == PAnthropic {
+			return vertexPublisherURL(trimmedBase, proto, model, proj, loc, stream)
 		}
 	}
 	return upstreamURL(trimmedBase, proto, clientPath, rawQuery, model, stream)
@@ -340,6 +363,9 @@ func (g *Gateway) serve(w http.ResponseWriter, r *http.Request, body []byte) {
 	model := peekModel(body)
 	if model == "" && clientProto == PGemini {
 		model = modelFromGeminiPath(r.URL.Path)
+	}
+	if model == "" && clientProto == PBedrock {
+		model = modelFromBedrockPath(r.URL.Path)
 	}
 	cands := g.router.selectFor(model, g.isHostShunned)
 	if len(cands) == 0 {
@@ -500,6 +526,20 @@ func (g *Gateway) attemptOnceCandidate(ctx context.Context, w io.Writer, cand *C
 		}
 		req.Header.Set("Content-Type", "application/json")
 		g.setUpstreamAuthHeaders(req.Header, a.headers, cand, a.proto, autoBetas)
+		if cand.vertexTok != nil {
+			tok, terr := cand.vertexTok.bearer(ctx, time.Now())
+			if terr != nil {
+				return nil, terr
+			}
+			if tok != "" {
+				req.Header.Set("Authorization", "Bearer "+tok)
+				req.Header.Del("x-goog-api-key")
+				req.Header.Del("x-api-key")
+			}
+		}
+		if cand.Bedrock != nil {
+			signAWSv4(req, b, *cand.Bedrock, time.Now())
+		}
 		return g.transport().RoundTrip(req)
 	}
 
@@ -556,6 +596,9 @@ func (g *Gateway) attemptOnceCandidate(ctx context.Context, w io.Writer, cand *C
 	if err != nil {
 		return nil, nil, false, &clientError{err: err}
 	}
+	if dialect == DialectVertex && a.proto == PAnthropic {
+		up = buildVertexAnthropic(up)
+	}
 	var autoBetas []string
 	if a.proto == PAnthropic {
 		autoBetas = anthropicAutoBetas(req)
@@ -572,8 +615,12 @@ func (g *Gateway) attemptOnceCandidate(ctx context.Context, w io.Writer, cand *C
 	}
 	if req.Stream {
 		if rw, ok := w.(http.ResponseWriter); ok {
-			rw.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
-			rw.Header().Set("Cache-Control", "no-cache")
+			if a.ClientProto == PBedrock {
+				rw.Header().Set("Content-Type", "application/vnd.amazon.eventstream")
+			} else {
+				rw.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+				rw.Header().Set("Cache-Control", "no-cache")
+			}
 			if res.StatusCode != http.StatusOK {
 				rw.WriteHeader(res.StatusCode)
 			}
@@ -726,72 +773,128 @@ func (g *Gateway) setUpstreamAuthHeaders(dst, src http.Header, cand *Candidate, 
 }
 
 // serveHTTPPassthrough transparently proxies non-chat endpoints (GET/DELETE,
-// /models, /images/*, multipart /audio/*, /files, /batches) without buffering.
+// /models, /images/*, multipart /audio/*, /files, /batches) without buffering,
+// with candidate failover on retryable idempotent GET/HEAD/DELETE requests.
 func (g *Gateway) serveHTTPPassthrough(w http.ResponseWriter, r *http.Request) {
 	g.metrics.requestsTotal.Add(1)
 	g.metrics.nonChatTotal.Add(1)
-	cand := g.router.primary()
-	base := g.base
-	proto := g.upstreamProto
-	provider := g.provider
-	if cand != nil {
-		base = cand.BaseURL
-		proto = cand.Proto
-		provider = cand.Name
-	}
-	if provider == "" {
-		provider = "upstream"
-	}
-	targetURL := joinUpstreamPath(base, r.URL.Path, r.URL.RawQuery)
-	var body io.Reader
-	if r.Body != nil && r.Body != http.NoBody && r.Method != http.MethodGet && r.Method != http.MethodHead {
-		body = r.Body
-	}
-	upReq, err := http.NewRequestWithContext(r.Context(), r.Method, targetURL, body)
-	if err != nil {
-		writeProtoError(w, ProtoOfPath(r.URL.Path), http.StatusBadRequest, "invalid_request_error", err.Error())
-		return
-	}
-	if r.ContentLength > 0 {
-		upReq.ContentLength = r.ContentLength
-	}
-	for k, vals := range r.Header {
-		switch http.CanonicalHeaderKey(k) {
-		case "Host", "Connection", "Content-Length", "Authorization", "X-Api-Key", "X-Goog-Api-Key", "Api-Key":
-			continue
-		default:
-			for _, v := range vals {
-				upReq.Header.Add(k, v)
-			}
+	cands := g.router.selectFor("", g.isHostShunned)
+	if len(cands) == 0 {
+		if p := g.router.primary(); p != nil {
+			cands = []*Candidate{p}
 		}
 	}
-	g.setUpstreamAuthHeaders(upReq.Header, r.Header, cand, proto, nil)
+	canFailover := (r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodDelete) && len(cands) > 1
+	maxTry := 1
+	if canFailover {
+		maxTry = len(cands)
+	}
 
-	res, err := g.transport().RoundTrip(upReq)
-	if err != nil {
-		g.metrics.errorsTransport.Add(1)
-		writeProtoError(w, ProtoOfPath(r.URL.Path), http.StatusBadGateway, "upstream_error", err.Error())
-		return
-	}
-	defer res.Body.Close()
-	for k, vals := range res.Header {
-		switch http.CanonicalHeaderKey(k) {
-		case "Connection", "Transfer-Encoding":
-			continue
-		default:
-			for _, v := range vals {
-				w.Header().Add(k, v)
+	var lastRes *http.Response
+	var lastErrBody []byte
+	var lastErr error
+
+	for idx := range maxTry {
+		var cand *Candidate
+		if idx < len(cands) {
+			cand = cands[idx]
+		}
+		if idx > 0 {
+			g.metrics.failoversTotal.Add(1)
+		}
+		base := g.base
+		proto := g.upstreamProto
+		provider := g.provider
+		if cand != nil {
+			base = cand.BaseURL
+			proto = cand.Proto
+			provider = cand.Name
+		}
+		if provider == "" {
+			provider = "upstream"
+		}
+		targetURL := joinUpstreamPath(base, r.URL.Path, r.URL.RawQuery)
+		var body io.Reader
+		if r.Body != nil && r.Body != http.NoBody && r.Method != http.MethodGet && r.Method != http.MethodHead {
+			body = r.Body
+		}
+		upReq, err := http.NewRequestWithContext(r.Context(), r.Method, targetURL, body)
+		if err != nil {
+			writeProtoError(w, ProtoOfPath(r.URL.Path), http.StatusBadRequest, "invalid_request_error", err.Error())
+			return
+		}
+		if r.ContentLength > 0 {
+			upReq.ContentLength = r.ContentLength
+		}
+		for k, vals := range r.Header {
+			switch http.CanonicalHeaderKey(k) {
+			case "Host", "Connection", "Content-Length", "Authorization", "X-Api-Key", "X-Goog-Api-Key", "Api-Key":
+				continue
+			default:
+				for _, v := range vals {
+					upReq.Header.Add(k, v)
+				}
 			}
 		}
+		g.setUpstreamAuthHeaders(upReq.Header, r.Header, cand, proto, nil)
+		if cand != nil && cand.vertexTok != nil {
+			tok, terr := cand.vertexTok.bearer(r.Context(), time.Now())
+			if terr == nil && tok != "" {
+				upReq.Header.Set("Authorization", "Bearer "+tok)
+			}
+		}
+		if cand != nil && cand.Bedrock != nil {
+			signAWSv4(upReq, nil, *cand.Bedrock, time.Now())
+		}
+
+		res, err := g.transport().RoundTrip(upReq)
+		if err != nil {
+			g.metrics.errorsTransport.Add(1)
+			lastErr = err
+			lastRes = nil
+			continue
+		}
+		if canFailover && (res.StatusCode == http.StatusTooManyRequests || res.StatusCode >= 500) && idx+1 < maxTry {
+			if res.StatusCode == http.StatusTooManyRequests {
+				g.metrics.errors429.Add(1)
+			} else {
+				g.metrics.errors5xx.Add(1)
+			}
+			lastErrBody, _ = io.ReadAll(io.LimitReader(res.Body, 1<<20))
+			res.Body.Close()
+			lastRes = res
+			lastErr = nil
+			continue
+		}
+		defer res.Body.Close()
+		for k, vals := range res.Header {
+			switch http.CanonicalHeaderKey(k) {
+			case "Connection", "Transfer-Encoding":
+				continue
+			default:
+				for _, v := range vals {
+					w.Header().Add(k, v)
+				}
+			}
+		}
+		w.WriteHeader(res.StatusCode)
+		copyWithFlush(w, res.Body)
+		g.record(attempt{
+			provider:    provider,
+			proto:       proto,
+			ClientProto: ProtoOfPath(r.URL.Path),
+			path:        r.URL.Path,
+		}, false, nil)
+		return
 	}
-	w.WriteHeader(res.StatusCode)
-	copyWithFlush(w, res.Body)
-	g.record(attempt{
-		provider:    provider,
-		proto:       proto,
-		ClientProto: ProtoOfPath(r.URL.Path),
-		path:        r.URL.Path,
-	}, false, nil)
+	if lastErr != nil {
+		writeProtoError(w, ProtoOfPath(r.URL.Path), http.StatusBadGateway, "upstream_error", lastErr.Error())
+		return
+	}
+	if lastRes != nil {
+		w.WriteHeader(lastRes.StatusCode)
+		_, _ = w.Write(lastErrBody)
+	}
 }
 
 func (g *Gateway) serveEmbed(w http.ResponseWriter, r *http.Request, body []byte) {
@@ -803,56 +906,383 @@ func (g *Gateway) serveEmbed(w http.ResponseWriter, r *http.Request, body []byte
 		model = modelFromGeminiPath(r.URL.Path)
 	}
 	cands := g.router.selectFor(model, g.isHostShunned)
-	var cand *Candidate
-	if len(cands) > 0 {
-		cand = cands[0]
-	} else {
-		cand = g.router.primary()
+	if len(cands) == 0 {
+		if p := g.router.primary(); p != nil {
+			cands = []*Candidate{p}
+		}
 	}
-	upProto := g.upstreamProto
-	provider := g.provider
-	if cand != nil {
-		upProto = cand.Proto
-		provider = cand.Name
+	if len(cands) == 0 {
+		g.metrics.errors5xx.Add(1)
+		writeProtoError(w, clientProto, http.StatusServiceUnavailable, "upstream_error", "no upstream candidate available for embedding model")
+		return
 	}
-	if upProto == "" || upProto == PAnthropic || upProto == PResponses {
-		upProto = PChat
+
+	var lastRes *http.Response
+	var lastErrBody []byte
+	var lastErr error
+
+	for idx, cand := range cands {
+		if idx > 0 {
+			g.metrics.failoversTotal.Add(1)
+		}
+		upProto := cand.Proto
+		provider := cand.Name
+		if upProto == "" || upProto == PAnthropic || upProto == PResponses {
+			upProto = PChat
+		}
+		if provider == "" {
+			provider = "upstream"
+		}
+		targetModel := cand.resolveModel(model)
+		sameFamily := clientProto == "" || clientProto == upProto || (clientProto != PGemini && upProto != PGemini)
+
+		var upBytes []byte
+		var targetURL string
+		if sameFamily {
+			upBytes = body
+			if targetModel != "" && targetModel != model {
+				upBytes = rewriteJSONModel(body, targetModel)
+			}
+			targetURL = embedUpstreamURLForCandidate(cand, upProto, r.URL.Path, r.URL.RawQuery, targetModel, false)
+		} else {
+			er, err := ParseEmbed(clientProto, body)
+			if err != nil {
+				writeProtoError(w, clientProto, http.StatusBadRequest, "invalid_request_error", err.Error())
+				return
+			}
+			if targetModel != "" {
+				er.Model = targetModel
+			}
+			if model == "" {
+				model = er.Model
+			}
+			upBytes, err = BuildEmbed(upProto, er)
+			if err != nil {
+				writeProtoError(w, clientProto, http.StatusBadRequest, "invalid_request_error", err.Error())
+				return
+			}
+			targetURL = embedUpstreamURLForCandidate(cand, upProto, r.URL.Path, r.URL.RawQuery, er.Model, len(er.Inputs) > 1)
+		}
+
+		upReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, targetURL, bytes.NewReader(upBytes))
+		if err != nil {
+			writeProtoError(w, clientProto, http.StatusBadRequest, "invalid_request_error", err.Error())
+			return
+		}
+		upReq.Header.Set("Content-Type", "application/json")
+		g.setUpstreamAuthHeaders(upReq.Header, r.Header, cand, upProto, nil)
+		if cand.vertexTok != nil {
+			if tok, terr := cand.vertexTok.bearer(r.Context(), time.Now()); terr == nil && tok != "" {
+				upReq.Header.Set("Authorization", "Bearer "+tok)
+				upReq.Header.Del("x-goog-api-key")
+			}
+		}
+		if cand.Bedrock != nil {
+			signAWSv4(upReq, upBytes, *cand.Bedrock, time.Now())
+		}
+
+		res, err := g.transport().RoundTrip(upReq)
+		if err != nil {
+			g.metrics.errorsTransport.Add(1)
+			lastErr = err
+			lastRes = nil
+			continue
+		}
+		maxResp := maxWholeRespBytes
+		if g.maxBodyBytes > maxResp {
+			maxResp = g.maxBodyBytes
+		}
+		raw, rerr := io.ReadAll(io.LimitReader(res.Body, maxResp))
+		res.Body.Close()
+		if rerr != nil {
+			g.metrics.errorsTransport.Add(1)
+			lastErr = rerr
+			lastRes = nil
+			continue
+		}
+		if res.StatusCode == http.StatusTooManyRequests || res.StatusCode >= 500 {
+			if res.StatusCode == http.StatusTooManyRequests {
+				g.metrics.errors429.Add(1)
+			} else {
+				g.metrics.errors5xx.Add(1)
+			}
+			lastRes = res
+			lastErrBody = raw
+			lastErr = nil
+			if idx+1 < len(cands) {
+				continue
+			}
+		}
+		if res.StatusCode >= 400 {
+			if ct := res.Header.Get("Content-Type"); ct != "" {
+				w.Header().Set("Content-Type", ct)
+			} else {
+				w.Header().Set("Content-Type", "application/json")
+			}
+			w.WriteHeader(res.StatusCode)
+			_, _ = w.Write(raw)
+			return
+		}
+
+		var outBytes []byte
+		var u *Usage
+		if sameFamily {
+			outBytes = raw
+			if dr, err := DecodeEmbedResp(upProto, raw); err == nil && dr.Usage.Counted {
+				uCopy := dr.Usage
+				u = &uCopy
+			}
+		} else {
+			dr, err := DecodeEmbedResp(upProto, raw)
+			if err != nil {
+				writeProtoError(w, clientProto, http.StatusBadGateway, "upstream_error", err.Error())
+				return
+			}
+			if dr.Model == "" {
+				dr.Model = model
+			}
+			outBytes, err = EncodeEmbedResp(clientProto, dr)
+			if err != nil {
+				writeProtoError(w, clientProto, http.StatusBadGateway, "upstream_error", err.Error())
+				return
+			}
+			if dr.Usage.Counted {
+				uCopy := dr.Usage
+				u = &uCopy
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(res.StatusCode)
+		_, _ = w.Write(outBytes)
+		g.record(attempt{
+			provider:    provider,
+			model:       model,
+			proto:       upProto,
+			ClientProto: clientProto,
+			path:        r.URL.Path,
+		}, false, u)
+		return
 	}
-	if provider == "" {
-		provider = "upstream"
+	if lastErr != nil {
+		writeProtoError(w, clientProto, http.StatusBadGateway, "upstream_error", lastErr.Error())
+		return
 	}
-	targetModel := model
-	if cand != nil {
-		targetModel = cand.resolveModel(model)
+	if lastRes != nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(lastRes.StatusCode)
+		_, _ = w.Write(lastErrBody)
 	}
-	sameFamily := clientProto == "" || clientProto == upProto || (clientProto != PGemini && upProto != PGemini)
+}
+
+func (g *Gateway) serveRerank(w http.ResponseWriter, r *http.Request, body []byte) {
+	g.metrics.requestsTotal.Add(1)
+	g.metrics.nonChatTotal.Add(1)
+	clientProto := protoOfRerankPath(r.URL.Path)
+	reqIR, err := ParseRerank(clientProto, body)
+	if err != nil {
+		writeProtoError(w, PChat, http.StatusBadRequest, "invalid_request_error", err.Error())
+		return
+	}
+	cands := g.router.selectFor(reqIR.Model, g.isHostShunned)
+	if len(cands) == 0 {
+		if p := g.router.primary(); p != nil {
+			cands = []*Candidate{p}
+		}
+	}
+	if len(cands) == 0 {
+		g.metrics.errors5xx.Add(1)
+		writeProtoError(w, PChat, http.StatusServiceUnavailable, "upstream_error", "no upstream candidate available for rerank")
+		return
+	}
+
+	var lastRes *http.Response
+	var lastErrBody []byte
+	var lastErr error
+
+	for idx, cand := range cands {
+		if idx > 0 {
+			g.metrics.failoversTotal.Add(1)
+		}
+		upProto := rerankProtoOfCandidate(cand)
+		cp := *reqIR
+		cp.Model = cand.resolveModel(reqIR.Model)
+		upBytes, err := BuildRerank(upProto, &cp)
+		if err != nil {
+			writeProtoError(w, PChat, http.StatusBadRequest, "invalid_request_error", err.Error())
+			return
+		}
+		targetURL := rerankUpstreamURL(cand, upProto, r.URL.Path, r.URL.RawQuery)
+		upReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, targetURL, bytes.NewReader(upBytes))
+		if err != nil {
+			writeProtoError(w, PChat, http.StatusBadRequest, "invalid_request_error", err.Error())
+			return
+		}
+		upReq.Header.Set("Content-Type", "application/json")
+		g.setUpstreamAuthHeaders(upReq.Header, r.Header, cand, cand.Proto, nil)
+		if cand.Bedrock != nil {
+			signAWSv4(upReq, upBytes, *cand.Bedrock, time.Now())
+		}
+		res, err := g.transport().RoundTrip(upReq)
+		if err != nil {
+			g.metrics.errorsTransport.Add(1)
+			lastErr = err
+			lastRes = nil
+			continue
+		}
+		raw, rerr := io.ReadAll(io.LimitReader(res.Body, maxWholeRespBytes))
+		res.Body.Close()
+		if rerr != nil {
+			g.metrics.errorsTransport.Add(1)
+			lastErr = rerr
+			lastRes = nil
+			continue
+		}
+		if res.StatusCode == http.StatusTooManyRequests || res.StatusCode >= 500 {
+			if res.StatusCode == http.StatusTooManyRequests {
+				g.metrics.errors429.Add(1)
+			} else {
+				g.metrics.errors5xx.Add(1)
+			}
+			lastRes = res
+			lastErrBody = raw
+			lastErr = nil
+			if idx+1 < len(cands) {
+				continue
+			}
+		}
+		if res.StatusCode >= 400 {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(res.StatusCode)
+			_, _ = w.Write(raw)
+			return
+		}
+		dr, err := DecodeRerankResp(upProto, raw)
+		if err != nil {
+			writeProtoError(w, PChat, http.StatusBadGateway, "upstream_error", err.Error())
+			return
+		}
+		if dr.Model == "" {
+			dr.Model = cp.Model
+		}
+		outBytes, err := EncodeRerankResp(clientProto, dr)
+		if err != nil {
+			writeProtoError(w, PChat, http.StatusBadGateway, "upstream_error", err.Error())
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(res.StatusCode)
+		_, _ = w.Write(outBytes)
+		var u *Usage
+		if dr.Usage.Counted {
+			uc := dr.Usage
+			u = &uc
+		}
+		g.record(attempt{provider: cand.Name, model: cp.Model, proto: upProto, ClientProto: clientProto, path: r.URL.Path}, false, u)
+		return
+	}
+	if lastErr != nil {
+		writeProtoError(w, PChat, http.StatusBadGateway, "upstream_error", lastErr.Error())
+		return
+	}
+	if lastRes != nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(lastRes.StatusCode)
+		_, _ = w.Write(lastErrBody)
+	}
+}
+
+func (g *Gateway) serveCountTokens(w http.ResponseWriter, r *http.Request, body []byte) {
+	g.metrics.requestsTotal.Add(1)
+	g.metrics.nonChatTotal.Add(1)
+	clientProto := PAnthropic
+	if strings.HasSuffix(r.URL.Path, ":countTokens") {
+		clientProto = PGemini
+	}
+	model := peekModel(body)
+	if model == "" && clientProto == PGemini {
+		model = modelFromGeminiPath(r.URL.Path)
+	}
+	cands := g.router.selectFor(model, g.isHostShunned)
+	if len(cands) == 0 {
+		if p := g.router.primary(); p != nil {
+			cands = []*Candidate{p}
+		}
+	}
+	if len(cands) == 0 {
+		writeProtoError(w, clientProto, http.StatusServiceUnavailable, "upstream_error", "no upstream candidate available")
+		return
+	}
+	cand := cands[0]
+	upProto := cand.Proto
+	if upProto == "" {
+		upProto = PAnthropic
+	}
+	targetModel := cand.resolveModel(model)
 
 	var upBytes []byte
 	var targetURL string
-	if sameFamily {
+	if clientProto == upProto {
 		upBytes = body
 		if targetModel != "" && targetModel != model {
 			upBytes = rewriteJSONModel(body, targetModel)
 		}
-		targetURL = embedUpstreamURLForCandidate(cand, upProto, r.URL.Path, r.URL.RawQuery, targetModel, false)
-	} else {
-		er, err := ParseEmbed(clientProto, body)
+		targetURL = joinUpstreamPath(cand.BaseURL, r.URL.Path, r.URL.RawQuery)
+	} else if upProto == PGemini {
+		req, err := Parse(clientProto, body)
 		if err != nil {
 			writeProtoError(w, clientProto, http.StatusBadRequest, "invalid_request_error", err.Error())
 			return
 		}
 		if targetModel != "" {
-			er.Model = targetModel
+			req.Model = targetModel
 		}
-		if model == "" {
-			model = er.Model
-		}
-		upBytes, err = BuildEmbed(upProto, er)
+		gemBody, err := Build(PGemini, req)
 		if err != nil {
 			writeProtoError(w, clientProto, http.StatusBadRequest, "invalid_request_error", err.Error())
 			return
 		}
-		targetURL = embedUpstreamURLForCandidate(cand, upProto, r.URL.Path, r.URL.RawQuery, er.Model, len(er.Inputs) > 1)
+		upBytes = append([]byte(`{"generateContentRequest":`), gemBody...)
+		upBytes = append(upBytes, '}')
+		dep := req.Model
+		if dep == "" {
+			dep = "gemini-2.5-flash"
+		}
+		trimmed := strings.TrimRight(cand.BaseURL, "/")
+		if hasVersionSuffix(trimmed) {
+			targetURL = trimmed + "/models/" + url.PathEscape(dep) + ":countTokens"
+		} else {
+			targetURL = trimmed + "/v1beta/models/" + url.PathEscape(dep) + ":countTokens"
+		}
+	} else {
+		srcBody := body
+		if clientProto == PGemini {
+			var wrap struct {
+				GenerateContentRequest json.RawMessage `json:"generateContentRequest"`
+			}
+			if json.Unmarshal(body, &wrap) == nil && len(wrap.GenerateContentRequest) > 0 {
+				srcBody = wrap.GenerateContentRequest
+			}
+		}
+		req, err := Parse(clientProto, srcBody)
+		if err != nil {
+			writeProtoError(w, clientProto, http.StatusBadRequest, "invalid_request_error", err.Error())
+			return
+		}
+		if targetModel != "" {
+			req.Model = targetModel
+		}
+		var berr error
+		upBytes, berr = Build(PAnthropic, req)
+		if berr != nil {
+			writeProtoError(w, clientProto, http.StatusBadRequest, "invalid_request_error", berr.Error())
+			return
+		}
+		trimmed := strings.TrimRight(cand.BaseURL, "/")
+		if hasVersionSuffix(trimmed) {
+			targetURL = trimmed + "/messages/count_tokens"
+		} else {
+			targetURL = trimmed + "/v1/messages/count_tokens"
+		}
 	}
 
 	upReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, targetURL, bytes.NewReader(upBytes))
@@ -862,70 +1292,37 @@ func (g *Gateway) serveEmbed(w http.ResponseWriter, r *http.Request, body []byte
 	}
 	upReq.Header.Set("Content-Type", "application/json")
 	g.setUpstreamAuthHeaders(upReq.Header, r.Header, cand, upProto, nil)
-
 	res, err := g.transport().RoundTrip(upReq)
 	if err != nil {
-		g.metrics.errorsTransport.Add(1)
 		writeProtoError(w, clientProto, http.StatusBadGateway, "upstream_error", err.Error())
 		return
 	}
 	defer res.Body.Close()
-
-	maxResp := maxWholeRespBytes
-	if g.maxBodyBytes > maxResp {
-		maxResp = g.maxBodyBytes
-	}
-	raw, rerr := io.ReadAll(io.LimitReader(res.Body, maxResp))
-	if rerr != nil {
-		writeProtoError(w, clientProto, http.StatusBadGateway, "upstream_error", rerr.Error())
-		return
-	}
-	if res.StatusCode >= 400 {
-		if ct := res.Header.Get("Content-Type"); ct != "" {
-			w.Header().Set("Content-Type", ct)
-		} else {
-			w.Header().Set("Content-Type", "application/json")
-		}
+	raw, _ := io.ReadAll(io.LimitReader(res.Body, maxWholeRespBytes))
+	w.Header().Set("Content-Type", "application/json")
+	if res.StatusCode >= 400 || clientProto == upProto {
 		w.WriteHeader(res.StatusCode)
 		_, _ = w.Write(raw)
 		return
 	}
-
-	var outBytes []byte
-	var u *Usage
-	if sameFamily {
-		outBytes = raw
-		if dr, err := DecodeEmbedResp(upProto, raw); err == nil && dr.Usage.Counted {
-			uCopy := dr.Usage
-			u = &uCopy
+	var count int
+	if upProto == PGemini {
+		var gr struct {
+			TotalTokens int `json:"totalTokens"`
 		}
+		_ = json.Unmarshal(raw, &gr)
+		count = gr.TotalTokens
 	} else {
-		dr, err := DecodeEmbedResp(upProto, raw)
-		if err != nil {
-			writeProtoError(w, clientProto, http.StatusBadGateway, "upstream_error", err.Error())
-			return
+		var ar struct {
+			InputTokens int `json:"input_tokens"`
 		}
-		if dr.Model == "" {
-			dr.Model = model
-		}
-		outBytes, err = EncodeEmbedResp(clientProto, dr)
-		if err != nil {
-			writeProtoError(w, clientProto, http.StatusBadGateway, "upstream_error", err.Error())
-			return
-		}
-		if dr.Usage.Counted {
-			uCopy := dr.Usage
-			u = &uCopy
-		}
+		_ = json.Unmarshal(raw, &ar)
+		count = ar.InputTokens
 	}
-	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(res.StatusCode)
-	_, _ = w.Write(outBytes)
-	g.record(attempt{
-		provider:    provider,
-		model:       model,
-		proto:       upProto,
-		ClientProto: clientProto,
-		path:        r.URL.Path,
-	}, false, u)
+	if clientProto == PGemini {
+		_, _ = w.Write([]byte(`{"totalTokens":` + strconv.Itoa(count) + `}`))
+	} else {
+		_, _ = w.Write([]byte(`{"input_tokens":` + strconv.Itoa(count) + `}`))
+	}
 }

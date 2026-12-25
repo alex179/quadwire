@@ -35,6 +35,9 @@ type cwContentPart struct {
 type cwMsg struct {
 	Role             string              `json:"role"`
 	Content          json.RawMessage     `json:"content,omitempty"`
+	Refusal          string              `json:"refusal,omitempty"`
+	Annotations      json.RawMessage     `json:"annotations,omitempty"`
+	Audio            *RespAudio          `json:"audio,omitempty"`
 	ReasoningContent string              `json:"reasoning_content,omitempty"`
 	Reasoning        string              `json:"reasoning,omitempty"`
 	ReasoningDetails []cwReasoningDetail `json:"reasoning_details,omitempty"`
@@ -79,6 +82,10 @@ type cwReq struct {
 	Modalities          []string           `json:"modalities,omitempty"`
 	Audio               *AudioOutputConfig `json:"audio,omitempty"`
 	Metadata            json.RawMessage    `json:"metadata,omitempty"`
+	Prediction          json.RawMessage    `json:"prediction,omitempty"`
+	WebSearchOptions    json.RawMessage    `json:"web_search_options,omitempty"`
+	LogitBias           json.RawMessage    `json:"logit_bias,omitempty"`
+	Store               *bool              `json:"store,omitempty"`
 	User                string             `json:"user,omitempty"`
 }
 
@@ -254,6 +261,10 @@ type cwParseReq struct {
 	Modalities          []string           `json:"modalities,omitempty"`
 	Audio               *AudioOutputConfig `json:"audio,omitempty"`
 	Metadata            json.RawMessage    `json:"metadata,omitempty"`
+	Prediction          json.RawMessage    `json:"prediction,omitempty"`
+	WebSearchOptions    json.RawMessage    `json:"web_search_options,omitempty"`
+	LogitBias           json.RawMessage    `json:"logit_bias,omitempty"`
+	Store               *bool              `json:"store,omitempty"`
 	User                string             `json:"user,omitempty"`
 }
 
@@ -279,10 +290,11 @@ type cwUsage struct {
 }
 
 type cwChoice struct {
-	Index        int     `json:"index"`
-	Delta        cwDelta `json:"delta"`
-	Message      *cwMsg  `json:"message,omitempty"`
-	FinishReason string  `json:"finish_reason,omitempty"`
+	Index        int             `json:"index"`
+	Delta        cwDelta         `json:"delta"`
+	Message      *cwMsg          `json:"message,omitempty"`
+	FinishReason string          `json:"finish_reason,omitempty"`
+	Logprobs     json.RawMessage `json:"logprobs,omitempty"`
 }
 
 type cwChunk struct {
@@ -415,6 +427,10 @@ func parseChat(body []byte) (*Request, error) {
 		Modalities:        r.Modalities,
 		AudioOutput:       r.Audio,
 		Metadata:          r.Metadata,
+		Prediction:        r.Prediction,
+		WebSearchOptions:  r.WebSearchOptions,
+		LogitBias:         r.LogitBias,
+		Store:             r.Store,
 		User:              r.User,
 	}
 	if r.Thinking != nil {
@@ -975,6 +991,10 @@ func buildChatWithDialect(r *Request, dialect string) ([]byte, error) {
 		buf = append(buf, '}')
 	}
 	buf = appendJSONRawField(buf, "metadata", r.Metadata, &first)
+	buf = appendJSONRawField(buf, "prediction", r.Prediction, &first)
+	buf = appendJSONRawField(buf, "web_search_options", r.WebSearchOptions, &first)
+	buf = appendJSONRawField(buf, "logit_bias", r.LogitBias, &first)
+	buf = appendJSONBoolField(buf, "store", r.Store, &first)
 	if r.User != "" {
 		buf = appendJSONStringField(buf, "user", r.User, &first)
 	}

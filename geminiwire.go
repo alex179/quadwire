@@ -3,10 +3,17 @@ package quadwire
 import (
 	"bytes"
 	"encoding/json"
+	"strconv"
 	"strings"
 )
 
 // Google Gemini wire codec.
+
+type gVideoMeta struct {
+	FPS         *int   `json:"fps,omitempty"`
+	StartOffset string `json:"startOffset,omitempty"`
+	EndOffset   string `json:"endOffset,omitempty"`
+}
 
 type gPart struct {
 	Text                string          `json:"text,omitempty"`
@@ -16,6 +23,7 @@ type gPart struct {
 	FunctionResponse    *gFR            `json:"functionResponse,omitempty"`
 	Data                *gInlineData    `json:"inlineData,omitempty"`
 	FileData            *gFileData      `json:"fileData,omitempty"`
+	VideoMetadata       *gVideoMeta     `json:"videoMetadata,omitempty"`
 	ExecutableCode      json.RawMessage `json:"executableCode,omitempty"`
 	CodeExecutionResult json.RawMessage `json:"codeExecutionResult,omitempty"`
 }
@@ -56,8 +64,10 @@ type gDecl struct {
 type gTool struct {
 	FunctionDeclarations []gDecl         `json:"functionDeclarations,omitempty"`
 	GoogleSearch         json.RawMessage `json:"googleSearch,omitempty"`
+	GoogleMaps           json.RawMessage `json:"googleMaps,omitempty"`
 	CodeExecution        json.RawMessage `json:"codeExecution,omitempty"`
 	URLContext           json.RawMessage `json:"urlContext,omitempty"`
+	ComputerUse          json.RawMessage `json:"computerUse,omitempty"`
 }
 
 type gFuncCallingCfg struct {
@@ -67,6 +77,7 @@ type gFuncCallingCfg struct {
 
 type gToolConfig struct {
 	FunctionCallingConfig *gFuncCallingCfg `json:"functionCallingConfig,omitempty"`
+	RetrievalConfig       json.RawMessage  `json:"retrievalConfig,omitempty"`
 }
 
 type gThinkingCfg struct {
@@ -76,18 +87,21 @@ type gThinkingCfg struct {
 }
 
 type gGenCfg struct {
-	MaxOutputTokens  *int            `json:"maxOutputTokens,omitempty"`
-	Temperature      *float64        `json:"temperature,omitempty"`
-	TopP             *float64        `json:"topP,omitempty"`
-	TopK             *int            `json:"topK,omitempty"`
-	Seed             *int            `json:"seed,omitempty"`
-	PresencePenalty  *float64        `json:"presencePenalty,omitempty"`
-	FrequencyPenalty *float64        `json:"frequencyPenalty,omitempty"`
-	StopSequences    json.RawMessage `json:"stopSequences,omitempty"`
-	ResponseMimeType string          `json:"responseMimeType,omitempty"`
-	ResponseSchema   json.RawMessage `json:"responseSchema,omitempty"`
-	ServiceTier      string          `json:"serviceTier,omitempty"`
-	ThinkingConfig   *gThinkingCfg   `json:"thinkingConfig,omitempty"`
+	MaxOutputTokens    *int            `json:"maxOutputTokens,omitempty"`
+	Temperature        *float64        `json:"temperature,omitempty"`
+	TopP               *float64        `json:"topP,omitempty"`
+	TopK               *int            `json:"topK,omitempty"`
+	Seed               *int            `json:"seed,omitempty"`
+	PresencePenalty    *float64        `json:"presencePenalty,omitempty"`
+	FrequencyPenalty   *float64        `json:"frequencyPenalty,omitempty"`
+	StopSequences      json.RawMessage `json:"stopSequences,omitempty"`
+	ResponseMimeType   string          `json:"responseMimeType,omitempty"`
+	ResponseSchema     json.RawMessage `json:"responseSchema,omitempty"`
+	ServiceTier        string          `json:"serviceTier,omitempty"`
+	MediaResolution    string          `json:"mediaResolution,omitempty"`
+	ResponseModalities []string        `json:"responseModalities,omitempty"`
+	SpeechConfig       json.RawMessage `json:"speechConfig,omitempty"`
+	ThinkingConfig     *gThinkingCfg   `json:"thinkingConfig,omitempty"`
 }
 
 type gReq struct {
@@ -153,6 +167,7 @@ type gParsePart struct {
 	FunctionResponse *gParseFR    `json:"functionResponse,omitempty"`
 	Data             *gInlineData `json:"inlineData,omitempty"`
 	FileData         *gFileData   `json:"fileData,omitempty"`
+	VideoMetadata    *gVideoMeta  `json:"videoMetadata,omitempty"`
 }
 
 type gParseContent struct {
@@ -188,6 +203,7 @@ func parseGemini(body []byte) (*Request, error) {
 	}
 	if r.ToolConfig != nil {
 		req.ToolChoice = toolChoiceFromGemini(r.ToolConfig)
+		req.RetrievalConfig = r.ToolConfig.RetrievalConfig
 	}
 	if r.GenerationConfig != nil {
 		g := r.GenerationConfig
@@ -204,6 +220,9 @@ func parseGemini(body []byte) (*Request, error) {
 		req.ResponseMimeType = g.ResponseMimeType
 		req.ResponseSchema = g.ResponseSchema
 		req.ServiceTier = g.ServiceTier
+		req.MediaResolution = g.MediaResolution
+		req.Modalities = g.ResponseModalities
+		req.SpeechConfig = g.SpeechConfig
 		if g.ThinkingConfig != nil {
 			if g.ThinkingConfig.ThinkingBudget != nil {
 				req.ThinkingBudget = *g.ThinkingConfig.ThinkingBudget
@@ -222,11 +241,17 @@ func parseGemini(body []byte) (*Request, error) {
 		if len(t.GoogleSearch) > 0 {
 			req.Tools = append(req.Tools, Tool{Type: "web_search", Vendor: PGemini, Raw: mustJSON(map[string]json.RawMessage{"googleSearch": t.GoogleSearch})})
 		}
+		if len(t.GoogleMaps) > 0 {
+			req.Tools = append(req.Tools, Tool{Type: "google_maps", Vendor: PGemini, Raw: mustJSON(map[string]json.RawMessage{"googleMaps": t.GoogleMaps})})
+		}
 		if len(t.CodeExecution) > 0 {
 			req.Tools = append(req.Tools, Tool{Type: "code_interpreter", Vendor: PGemini, Raw: mustJSON(map[string]json.RawMessage{"codeExecution": t.CodeExecution})})
 		}
 		if len(t.URLContext) > 0 {
 			req.Tools = append(req.Tools, Tool{Type: "url_context", Vendor: PGemini, Raw: mustJSON(map[string]json.RawMessage{"urlContext": t.URLContext})})
+		}
+		if len(t.ComputerUse) > 0 {
+			req.Tools = append(req.Tools, Tool{Type: "computer", Vendor: PGemini, Raw: mustJSON(map[string]json.RawMessage{"computerUse": t.ComputerUse})})
 		}
 	}
 	req.Messages = make([]Message, 0, len(r.Contents))
@@ -254,9 +279,13 @@ func parseGemini(body []byte) (*Request, error) {
 						Images: []string{p.Data.MimeType, p.Data.Data},
 					})
 				} else {
+					var fps *int
+					if p.Data.MimeType != "" && strings.HasPrefix(strings.ToLower(p.Data.MimeType), "video/") && p.VideoMetadata != nil {
+						fps = p.VideoMetadata.FPS
+					}
 					msg.Parts = append(msg.Parts, Part{
 						Kind:  KMedia,
-						Media: &MediaPart{MediaType: inferMediaTypeFromMime(p.Data.MimeType), MimeType: p.Data.MimeType, Data: p.Data.Data},
+						Media: &MediaPart{MediaType: inferMediaTypeFromMime(p.Data.MimeType), MimeType: p.Data.MimeType, Data: p.Data.Data, FPS: fps},
 					})
 				}
 			case p.FileData != nil:
@@ -267,9 +296,13 @@ func parseGemini(body []byte) (*Request, error) {
 						Images: []string{p.FileData.MimeType, p.FileData.FileURI},
 					})
 				} else {
+					var fps *int
+					if p.VideoMetadata != nil {
+						fps = p.VideoMetadata.FPS
+					}
 					msg.Parts = append(msg.Parts, Part{
 						Kind:  KMedia,
-						Media: &MediaPart{MediaType: inferMediaTypeFromMime(p.FileData.MimeType), MimeType: p.FileData.MimeType, URL: p.FileData.FileURI},
+						Media: &MediaPart{MediaType: inferMediaTypeFromMime(p.FileData.MimeType), MimeType: p.FileData.MimeType, URL: p.FileData.FileURI, FPS: fps},
 					})
 				}
 			case p.Thought != nil && *p.Thought:
@@ -439,7 +472,13 @@ func buildGemini(r *Request) ([]byte, error) {
 					buf = appendJSONString(buf, mime)
 					buf = append(buf, `,"data":`...)
 					buf = appendJSONString(buf, p.Media.Data)
-					buf = append(buf, "}}"...)
+					buf = append(buf, '}')
+					if p.Media.FPS != nil && *p.Media.FPS > 0 {
+						buf = append(buf, `,"videoMetadata":{"fps":`...)
+						buf = strconv.AppendInt(buf, int64(*p.Media.FPS), 10)
+						buf = append(buf, '}')
+					}
+					buf = append(buf, '}')
 				} else {
 					uri := p.Media.URL
 					if uri == "" {
@@ -449,7 +488,13 @@ func buildGemini(r *Request) ([]byte, error) {
 					buf = appendJSONString(buf, mime)
 					buf = append(buf, `,"fileUri":`...)
 					buf = appendJSONString(buf, uri)
-					buf = append(buf, "}}"...)
+					buf = append(buf, '}')
+					if p.Media.FPS != nil && *p.Media.FPS > 0 {
+						buf = append(buf, `,"videoMetadata":{"fps":`...)
+						buf = strconv.AppendInt(buf, int64(*p.Media.FPS), 10)
+						buf = append(buf, '}')
+					}
+					buf = append(buf, '}')
 				}
 			case KThinking:
 				if !pFirst {
@@ -635,6 +680,12 @@ func buildGemini(r *Request) ([]byte, error) {
 				}
 				emittedGroups++
 				buf = append(buf, `{"urlContext":{}}`...)
+			case "google_maps":
+				if emittedGroups > 0 {
+					buf = append(buf, ',')
+				}
+				emittedGroups++
+				buf = append(buf, `{"googleMaps":{}}`...)
 			}
 		}
 		if emittedGroups == 0 {
@@ -647,8 +698,18 @@ func buildGemini(r *Request) ([]byte, error) {
 		}
 	}
 
-	if r.ToolChoice != nil {
-		if tc := geminiToolConfigOf(r.ToolChoice); tc != nil {
+	if r.ToolChoice != nil || len(bytes.TrimSpace(r.RetrievalConfig)) > 0 {
+		var tc *gToolConfig
+		if r.ToolChoice != nil {
+			tc = geminiToolConfigOf(r.ToolChoice)
+		}
+		if tc == nil && len(bytes.TrimSpace(r.RetrievalConfig)) > 0 {
+			tc = &gToolConfig{}
+		}
+		if tc != nil {
+			if len(bytes.TrimSpace(r.RetrievalConfig)) > 0 && json.Valid(bytes.TrimSpace(r.RetrievalConfig)) {
+				tc.RetrievalConfig = bytes.TrimSpace(r.RetrievalConfig)
+			}
 			var err error
 			buf, err = appendJSONMarshalField(buf, "toolConfig", tc, &first)
 			if err != nil {
@@ -667,6 +728,7 @@ func buildGemini(r *Request) ([]byte, error) {
 	hasGenCfg := r.Temperature != nil || r.TopP != nil || r.TopK != nil || r.Seed != nil ||
 		r.PresencePenalty != nil || r.FrequencyPenalty != nil || len(stopArr) > 0 ||
 		respMime != "" || len(respSchema) > 0 || r.ServiceTier != "" ||
+		r.MediaResolution != "" || len(r.Modalities) > 0 || len(bytes.TrimSpace(r.SpeechConfig)) > 0 ||
 		hasThinkingCfg || r.MaxTokens > 0
 
 	if hasGenCfg {
@@ -703,6 +765,21 @@ func buildGemini(r *Request) ([]byte, error) {
 		if r.ServiceTier != "" {
 			buf = appendJSONStringField(buf, "serviceTier", r.ServiceTier, &gFirst)
 		}
+		if r.MediaResolution != "" {
+			buf = appendJSONStringField(buf, "mediaResolution", r.MediaResolution, &gFirst)
+		}
+		if len(r.Modalities) > 0 {
+			buf = appendJSONFieldKey(buf, "responseModalities", &gFirst)
+			buf = append(buf, '[')
+			for i, m := range r.Modalities {
+				if i > 0 {
+					buf = append(buf, ',')
+				}
+				buf = appendJSONString(buf, strings.ToUpper(strings.TrimSpace(m)))
+			}
+			buf = append(buf, ']')
+		}
+		buf = appendJSONRawField(buf, "speechConfig", r.SpeechConfig, &gFirst)
 		if hasThinkingCfg {
 			buf = appendJSONFieldKey(buf, "thinkingConfig", &gFirst)
 			buf = append(buf, '{')
