@@ -6,9 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"math"
 	"net/http"
-	"strconv"
 	"strings"
 	"sync"
 	"unicode/utf8"
@@ -109,39 +107,48 @@ func newStreamEncoder(proto string) (streamEncoder, error) {
 	return nil, errProto
 }
 
+type streamFrameReader struct {
+	proto   string
+	src     io.Reader
+	sc      *sseScanner
+	scratch []byte
+}
+
+func newStreamFrameReader(proto string, src io.Reader) streamFrameReader {
+	if proto == PBedrock {
+		return streamFrameReader{proto: proto, src: src}
+	}
+	return streamFrameReader{proto: proto, sc: newSSEScanner(src)}
+}
+
+func (r *streamFrameReader) close() {
+	if r.sc != nil {
+		r.sc.Close()
+	}
+}
+
+func (r *streamFrameReader) next() (ev string, payload []byte, ok bool, err error) {
+	if r.proto == PBedrock {
+		ev, payload, r.scratch, err = readEventStreamFrameInto(r.src, r.scratch)
+		if errors.Is(err, io.EOF) {
+			return "", nil, false, nil
+		}
+		return ev, payload, err == nil, err
+	}
+	return r.sc.Next()
+}
+
 // DecodeStream turns a wire stream body into IR deltas.
 func DecodeStream(proto string, data []byte) ([]Delta, error) {
 	dec, err := newStreamDecoder(proto)
 	if err != nil {
 		return nil, err
 	}
-	if proto == PBedrock {
-		br := bytes.NewReader(data)
-		var ds []Delta
-		var scratch []byte
-		for {
-			ev, payload, nextScratch, ferr := readEventStreamFrameInto(br, scratch)
-			scratch = nextScratch
-			if ferr != nil {
-				if errors.Is(ferr, io.EOF) {
-					break
-				}
-				return ds, ferr
-			}
-			chunk, cerr := dec.Feed(ev, payload)
-			if cerr != nil {
-				return ds, cerr
-			}
-			ds = append(ds, chunk...)
-		}
-		ds = append(ds, dec.Flush()...)
-		return ds, nil
-	}
-	sc := newSSEScanner(bytes.NewReader(data))
-	defer sc.Close()
+	fr := newStreamFrameReader(proto, bytes.NewReader(data))
+	defer fr.close()
 	var ds []Delta
 	for {
-		ev, payload, ok, serr := sc.Next()
+		ev, payload, ok, serr := fr.next()
 		if serr != nil {
 			return ds, serr
 		}
@@ -154,8 +161,7 @@ func DecodeStream(proto string, data []byte) ([]Delta, error) {
 		}
 		ds = append(ds, chunk...)
 	}
-	ds = append(ds, dec.Flush()...)
-	return ds, nil
+	return append(ds, dec.Flush()...), nil
 }
 
 // EncodeStream turns IR deltas into a wire stream body.
@@ -170,17 +176,13 @@ func EncodeStream(proto string, ds []Delta) ([]byte, error) {
 		if eerr != nil {
 			return nil, eerr
 		}
-		if len(b) > 0 {
-			out.Write(b)
-		}
+		out.Write(b)
 	}
 	tail, ferr := enc.Flush()
 	if ferr != nil {
 		return nil, ferr
 	}
-	if len(tail) > 0 {
-		out.Write(tail)
-	}
+	out.Write(tail)
 	return out.Bytes(), nil
 }
 
@@ -215,46 +217,23 @@ func TranslateStream(srcProto, dstProto string, src io.Reader, dst io.Writer) (*
 		}
 		return nil
 	}
-	if srcProto == PBedrock {
-		var scratch []byte
-		for {
-			ev, payload, nextScratch, ferr := readEventStreamFrameInto(src, scratch)
-			scratch = nextScratch
-			if ferr != nil {
-				if errors.Is(ferr, io.EOF) {
-					break
-				}
-				return usage, ferr
-			}
-			ds, derr := dec.Feed(ev, payload)
-			if derr != nil {
-				return usage, derr
-			}
-			for _, d := range ds {
-				if err := emit(d); err != nil {
-					return usage, err
-				}
-			}
+	fr := newStreamFrameReader(srcProto, src)
+	defer fr.close()
+	for {
+		ev, payload, ok, serr := fr.next()
+		if serr != nil {
+			return usage, serr
 		}
-	} else {
-		sc := newSSEScanner(src)
-		defer sc.Close()
-		for {
-			ev, payload, ok, serr := sc.Next()
-			if serr != nil {
-				return usage, serr
-			}
-			if !ok {
-				break
-			}
-			ds, ferr := dec.Feed(ev, payload)
-			if ferr != nil {
-				return usage, ferr
-			}
-			for _, d := range ds {
-				if err := emit(d); err != nil {
-					return usage, err
-				}
+		if !ok {
+			break
+		}
+		ds, derr := dec.Feed(ev, payload)
+		if derr != nil {
+			return usage, derr
+		}
+		for _, d := range ds {
+			if err := emit(d); err != nil {
+				return usage, err
 			}
 		}
 	}
@@ -294,13 +273,10 @@ func DecodeWhole(proto string, body []byte) (*Resp, error) {
 			return resp, nil
 		}
 		ch := c.Choices[0]
-		resp.Finish = normFinish(ch.FinishReason)
-		resp.Logprobs = ch.Logprobs
+		resp.Finish, resp.Logprobs = normFinish(ch.FinishReason), ch.Logprobs
 		if ch.Message != nil {
 			resp.Text = cwContentText(ch.Message.Content)
-			resp.Refusal = ch.Message.Refusal
-			resp.Annotations = ch.Message.Annotations
-			resp.Audio = ch.Message.Audio
+			resp.Refusal, resp.Annotations, resp.Audio = ch.Message.Refusal, ch.Message.Annotations, ch.Message.Audio
 			resp.Thinking = ch.Message.ReasoningContent
 			if resp.Thinking == "" {
 				resp.Thinking = ch.Message.Reasoning
@@ -323,9 +299,7 @@ func DecodeWhole(proto string, body []byte) (*Resp, error) {
 			for _, choice := range c.Choices {
 				rc := RespChoice{Index: choice.Index, Finish: normFinish(choice.FinishReason)}
 				if choice.Message != nil {
-					rc.Text = cwContentText(choice.Message.Content)
-					rc.Refusal = choice.Message.Refusal
-					rc.Thinking = choice.Message.ReasoningContent
+					rc.Text, rc.Refusal, rc.Thinking = cwContentText(choice.Message.Content), choice.Message.Refusal, choice.Message.ReasoningContent
 					for _, tc := range choice.Message.ToolCalls {
 						if tc.Function != nil {
 							rc.Calls = append(rc.Calls, ToolCall{ID: tc.ID, Name: tc.Function.Name, Arguments: tc.Function.Arguments})
@@ -345,7 +319,7 @@ func DecodeWhole(proto string, body []byte) (*Resp, error) {
 		if err := json.Unmarshal(body, &a); err != nil {
 			return nil, err
 		}
-		resp := &Resp{Finish: normFinish(a.StopReason)}
+		resp := &Resp{Finish: normFinish(a.StopReason), Usage: parseAnthropicUsage(&a.Usage)}
 		var textBuf, thinkBuf strings.Builder
 		for _, rawB := range a.Content {
 			var b aBlock
@@ -355,40 +329,18 @@ func DecodeWhole(proto string, body []byte) (*Resp, error) {
 			switch b.Type {
 			case "text":
 				textBuf.WriteString(b.Text)
-				if len(bytes.TrimSpace(b.Citations)) > 0 && string(bytes.TrimSpace(b.Citations)) != "null" {
-					resp.ServerBlocks = append(resp.ServerBlocks, Part{
-						Kind:       KServerBlock,
-						Sealed:     true,
-						SealedBy:   PAnthropic,
-						ServerType: "citations",
-						ServerRaw:  bytes.TrimSpace(b.Citations),
-					})
+				if cit := jsonNullTrim(b.Citations); len(cit) > 0 {
+					resp.ServerBlocks = append(resp.ServerBlocks, Part{Kind: KServerBlock, Sealed: true, SealedBy: PAnthropic, ServerType: "citations", ServerRaw: cit})
 				}
 			case "thinking":
 				thinkBuf.WriteString(b.Thinking)
 			case "tool_use":
 				resp.Calls = append(resp.Calls, ToolCall{ID: b.ID, Name: b.Name, Arguments: string(b.Input)})
 			case "server_tool_use", "web_search_tool_result":
-				resp.ServerBlocks = append(resp.ServerBlocks, Part{
-					Kind:       KServerBlock,
-					Sealed:     true,
-					SealedBy:   PAnthropic,
-					ServerType: b.Type,
-					ServerRaw:  rawB,
-					Text:       b.Text,
-				})
+				resp.ServerBlocks = append(resp.ServerBlocks, Part{Kind: KServerBlock, Sealed: true, SealedBy: PAnthropic, ServerType: b.Type, ServerRaw: rawB, Text: b.Text})
 			}
 		}
-		resp.Text = textBuf.String()
-		resp.Thinking = thinkBuf.String()
-		resp.Usage = Usage{
-			Prompt:      a.Usage.InputTokens,
-			Completion:  a.Usage.OutputTokens,
-			CachedRead:  a.Usage.CacheReadInputTokens,
-			CachedWrite: a.Usage.CacheCreationInputTokens,
-			Protocol:    PAnthropic,
-			Counted:     true,
-		}
+		resp.Text, resp.Thinking = textBuf.String(), thinkBuf.String()
 		return resp, nil
 	case PGemini:
 		var g gResp
@@ -402,13 +354,7 @@ func DecodeWhole(proto string, body []byte) (*Resp, error) {
 				resp.Finish = normFinish(cand.FinishReason)
 			}
 			if len(cand.GroundingMetadata) > 0 {
-				resp.ServerBlocks = append(resp.ServerBlocks, Part{
-					Kind:       KServerBlock,
-					Sealed:     true,
-					SealedBy:   PGemini,
-					ServerType: "grounding",
-					ServerRaw:  cand.GroundingMetadata,
-				})
+				resp.ServerBlocks = append(resp.ServerBlocks, Part{Kind: KServerBlock, Sealed: true, SealedBy: PGemini, ServerType: "grounding", ServerRaw: cand.GroundingMetadata})
 			}
 			for _, p := range cand.Content.Parts {
 				switch {
@@ -423,37 +369,19 @@ func DecodeWhole(proto string, body []byte) (*Resp, error) {
 				case p.Text != "":
 					textBuf.WriteString(p.Text)
 				}
-				if len(p.ExecutableCode) > 0 {
-					resp.ServerBlocks = append(resp.ServerBlocks, Part{
-						Kind:       KServerBlock,
-						Sealed:     true,
-						SealedBy:   PGemini,
-						ServerType: "executable_code",
-						ServerRaw:  p.ExecutableCode,
-					})
-				}
-				if len(p.CodeExecutionResult) > 0 {
-					resp.ServerBlocks = append(resp.ServerBlocks, Part{
-						Kind:       KServerBlock,
-						Sealed:     true,
-						SealedBy:   PGemini,
-						ServerType: "code_execution_result",
-						ServerRaw:  p.CodeExecutionResult,
-					})
+				for _, sb := range []struct {
+					t string
+					r json.RawMessage
+				}{{"executable_code", p.ExecutableCode}, {"code_execution_result", p.CodeExecutionResult}} {
+					if len(sb.r) > 0 {
+						resp.ServerBlocks = append(resp.ServerBlocks, Part{Kind: KServerBlock, Sealed: true, SealedBy: PGemini, ServerType: sb.t, ServerRaw: sb.r})
+					}
 				}
 			}
 		}
-		resp.Text = textBuf.String()
-		resp.Thinking = thinkBuf.String()
+		resp.Text, resp.Thinking = textBuf.String(), thinkBuf.String()
 		if g.UsageMetadata != nil {
-			resp.Usage = Usage{
-				Prompt:     g.UsageMetadata.PromptTokenCount,
-				Completion: g.UsageMetadata.CandidatesTokenCount,
-				Reasoning:  g.UsageMetadata.ThoughtsTokenCount,
-				CachedRead: g.UsageMetadata.CachedContentTokenCount,
-				Protocol:   PGemini,
-				Counted:    true,
-			}
+			resp.Usage = Usage{Prompt: g.UsageMetadata.PromptTokenCount, Completion: g.UsageMetadata.CandidatesTokenCount, Reasoning: g.UsageMetadata.ThoughtsTokenCount, CachedRead: g.UsageMetadata.CachedContentTokenCount, Protocol: PGemini, Counted: true}
 		}
 		return resp, nil
 	case PResponses:
@@ -475,11 +403,7 @@ func EncodeWhole(proto string, resp *Resp) ([]byte, error) {
 		for _, c := range resp.Calls {
 			msg.ToolCalls = append(msg.ToolCalls, cwToolCall{ID: c.ID, Type: "function", Function: &cwToolFunc{Name: c.Name, Arguments: c.Arguments}})
 		}
-		ch := cwChunk{
-			ID:      "chatcmpl_1",
-			Object:  "chat.completion",
-			Choices: []cwChoice{{Index: 0, Message: &msg, FinishReason: chatFinishOf(resp.Finish)}},
-		}
+		ch := cwChunk{ID: "chatcmpl_1", Object: "chat.completion", Choices: []cwChoice{{Index: 0, Message: &msg, FinishReason: chatFinishOf(resp.Finish)}}}
 		if resp.Usage.Counted {
 			ch.Usage = buildChatUsage(resp.Usage)
 		}
@@ -493,8 +417,8 @@ func EncodeWhole(proto string, resp *Resp) ([]byte, error) {
 			blocks = append(blocks, aBlock{Type: "text", Text: resp.Text})
 		}
 		for _, sb := range resp.ServerBlocks {
-			if sb.SealedBy == PAnthropic && len(sb.ServerRaw) > 0 && json.Valid(bytes.TrimSpace(sb.ServerRaw)) {
-				blocks = append(blocks, json.RawMessage(bytes.TrimSpace(sb.ServerRaw)))
+			if raw := bytes.TrimSpace(sb.ServerRaw); sb.SealedBy == PAnthropic && len(raw) > 0 && json.Valid(raw) {
+				blocks = append(blocks, json.RawMessage(raw))
 			} else if sb.Text != "" {
 				blocks = append(blocks, aBlock{Type: "text", Text: sb.Text})
 			}
@@ -502,7 +426,7 @@ func EncodeWhole(proto string, resp *Resp) ([]byte, error) {
 		for _, c := range resp.Calls {
 			blocks = append(blocks, aBlock{Type: "tool_use", ID: c.ID, Name: c.Name, Input: validJSONObject(c.Arguments)})
 		}
-		out := struct {
+		return json.Marshal(struct {
 			ID         string `json:"id"`
 			Type       string `json:"type"`
 			Role       string `json:"role"`
@@ -510,19 +434,9 @@ func EncodeWhole(proto string, resp *Resp) ([]byte, error) {
 			StopReason string `json:"stop_reason"`
 			Usage      aUsage `json:"usage"`
 		}{
-			ID:         "msg_1",
-			Type:       "message",
-			Role:       "assistant",
-			Content:    blocks,
-			StopReason: stopReasonOf(resp.Finish),
-			Usage: aUsage{
-				InputTokens:              resp.Usage.Prompt,
-				OutputTokens:             resp.Usage.Completion,
-				CacheReadInputTokens:     resp.Usage.CachedRead,
-				CacheCreationInputTokens: resp.Usage.CachedWrite,
-			},
-		}
-		return json.Marshal(out)
+			ID: "msg_1", Type: "message", Role: "assistant", Content: blocks, StopReason: stopReasonOf(resp.Finish),
+			Usage: aUsage{InputTokens: resp.Usage.Prompt, OutputTokens: resp.Usage.Completion, CacheReadInputTokens: resp.Usage.CachedRead, CacheCreationInputTokens: resp.Usage.CachedWrite},
+		})
 	case PGemini:
 		var parts []gPart
 		if resp.Thinking != "" {
@@ -550,28 +464,16 @@ func EncodeWhole(proto string, resp *Resp) ([]byte, error) {
 		}
 		g := gResp{Candidates: []gCandidate{{Content: gContent{Role: "model", Parts: parts}, FinishReason: geminiFinishOf(resp.Finish), GroundingMetadata: grounding}}}
 		if resp.Usage.Counted {
-			g.UsageMetadata = &gUsage{
-				PromptTokenCount:        resp.Usage.Prompt,
-				CandidatesTokenCount:    resp.Usage.Completion,
-				ThoughtsTokenCount:      resp.Usage.Reasoning,
-				CachedContentTokenCount: resp.Usage.CachedRead,
-			}
+			g.UsageMetadata = &gUsage{PromptTokenCount: resp.Usage.Prompt, CandidatesTokenCount: resp.Usage.Completion, ThoughtsTokenCount: resp.Usage.Reasoning, CachedContentTokenCount: resp.Usage.CachedRead}
 		}
 		return json.Marshal(g)
 	case PResponses:
 		var items []rItem
 		if resp.Thinking != "" {
-			items = append(items, rItem{
-				Type:    "reasoning",
-				Summary: []rSummaryPart{{Type: "summary_text", Text: resp.Thinking}},
-			})
+			items = append(items, rItem{Type: "reasoning", Summary: []rSummaryPart{{Type: "summary_text", Text: resp.Thinking}}})
 		}
 		if resp.Text != "" {
-			items = append(items, rItem{
-				Type:    "message",
-				Role:    "assistant",
-				Content: mustJSON([]rContentPart{{Type: "output_text", Text: resp.Text}}),
-			})
+			items = append(items, rItem{Type: "message", Role: "assistant", Content: mustJSON([]rContentPart{{Type: "output_text", Text: resp.Text}})})
 		}
 		for _, c := range resp.Calls {
 			items = append(items, rItem{Type: "function_call", CallID: c.ID, Name: c.Name, Arguments: c.Arguments})
@@ -583,20 +485,13 @@ func EncodeWhole(proto string, resp *Resp) ([]byte, error) {
 		if resp.Usage.Reasoning > 0 {
 			u.OutputTokensDetails = &rOutUsageDetails{ReasoningTokens: resp.Usage.Reasoning}
 		}
-		out := struct {
+		return json.Marshal(struct {
 			ID     string  `json:"id"`
 			Object string  `json:"object"`
 			Output []rItem `json:"output"`
 			Status string  `json:"status"`
 			Usage  rUsage  `json:"usage"`
-		}{
-			ID:     "resp_1",
-			Object: "response",
-			Output: items,
-			Status: responsesStatusOf(resp.Finish),
-			Usage:  u,
-		}
-		return json.Marshal(out)
+		}{ID: "resp_1", Object: "response", Output: items, Status: responsesStatusOf(resp.Finish), Usage: u})
 	case PBedrock:
 		return encodeBedrockWhole(resp)
 	}
@@ -826,50 +721,52 @@ func (s *usageSniffer) processPayload(payload []byte) {
 		if !bytes.Contains(payload, kwUsage) {
 			return
 		}
-		var c cwChunk
-		if json.Unmarshal(payload, &c) == nil && c.Usage != nil {
-			u := parseChatUsage(c.Usage)
+		if v := jsonGetRaw(payload, "usage"); len(v) > 0 {
+			u := parseChatUsageRaw(v)
 			mergeUsage(&s.usage, &u)
 		}
 	case PAnthropic:
 		if !bytes.Contains(payload, kwUsage) {
 			return
 		}
-		var ev aStreamEvent
-		if json.Unmarshal(payload, &ev) != nil {
+		var evTypeRaw, msgVal, usageVal []byte
+		if !jsonForEachField(payload, func(k, v []byte) bool {
+			switch string(k) {
+			case "type":
+				evTypeRaw, _ = jsonRawString(v)
+			case "message":
+				msgVal = v
+			case "usage":
+				usageVal = jsonNullTrim(v)
+			}
+			return true
+		}) {
 			return
 		}
-		if ev.Type == "message_start" && ev.Message != nil && ev.Message.Usage != nil {
-			u := parseAnthropicUsage(ev.Message.Usage)
-			mergeUsage(&s.usage, &u)
+		if string(evTypeRaw) == "message_start" {
+			if uv := jsonGetRaw(msgVal, "usage"); len(uv) > 0 {
+				u := parseAnthropicUsageRaw(uv)
+				mergeUsage(&s.usage, &u)
+			}
 		}
-		if ev.Usage != nil {
-			u := parseAnthropicUsage(ev.Usage)
+		if len(usageVal) > 0 {
+			u := parseAnthropicUsageRaw(usageVal)
 			mergeUsage(&s.usage, &u)
 		}
 	case PGemini:
 		if !bytes.Contains(payload, kwUsageMetadata) {
 			return
 		}
-		var g gResp
-		if json.Unmarshal(payload, &g) == nil && g.UsageMetadata != nil {
-			u := Usage{
-				Prompt:     g.UsageMetadata.PromptTokenCount,
-				Completion: g.UsageMetadata.CandidatesTokenCount,
-				Reasoning:  g.UsageMetadata.ThoughtsTokenCount,
-				CachedRead: g.UsageMetadata.CachedContentTokenCount,
-				Protocol:   PGemini,
-				Counted:    true,
-			}
+		if v := jsonGetRaw(payload, "usageMetadata"); len(v) > 0 {
+			u := parseGeminiUsageRaw(v)
 			mergeUsage(&s.usage, &u)
 		}
 	case PResponses:
 		if !bytes.Contains(payload, kwUsage) {
 			return
 		}
-		var ev rStreamEvent
-		if json.Unmarshal(payload, &ev) == nil && ev.Response != nil && ev.Response.Usage != nil {
-			u := parseResponsesUsage(ev.Response.Usage)
+		if rv := jsonGetRaw(jsonGetRaw(payload, "response"), "usage"); len(rv) > 0 {
+			u := parseResponsesUsageRaw(rv)
 			mergeUsage(&s.usage, &u)
 		}
 	}
@@ -1101,34 +998,11 @@ type schemaSpec struct {
 }
 
 func extractSchemaSpec(r *Request) *schemaSpec {
-	if len(r.ResponseFormat) > 0 {
-		var rf struct {
-			Type       string `json:"type"`
-			JSONSchema *struct {
-				Name   string          `json:"name"`
-				Schema json.RawMessage `json:"schema"`
-				Strict *bool           `json:"strict"`
-			} `json:"json_schema"`
+	for _, raw := range []json.RawMessage{r.ResponseFormat, r.OutputFormat} {
+		if len(raw) == 0 {
+			continue
 		}
-		if json.Unmarshal(r.ResponseFormat, &rf) == nil {
-			switch rf.Type {
-			case "json_object":
-				return &schemaSpec{Kind: "json_object"}
-			case "json_schema":
-				if rf.JSONSchema != nil {
-					return &schemaSpec{
-						Kind:   "json_schema",
-						Name:   rf.JSONSchema.Name,
-						Schema: rf.JSONSchema.Schema,
-						Strict: rf.JSONSchema.Strict,
-					}
-				}
-				return &schemaSpec{Kind: "json_schema"}
-			}
-		}
-	}
-	if len(r.OutputFormat) > 0 {
-		var of struct {
+		var obj struct {
 			Type       string          `json:"type"`
 			Name       string          `json:"name"`
 			Schema     json.RawMessage `json:"schema"`
@@ -1139,123 +1013,50 @@ func extractSchemaSpec(r *Request) *schemaSpec {
 				Strict *bool           `json:"strict"`
 			} `json:"json_schema"`
 		}
-		if json.Unmarshal(r.OutputFormat, &of) == nil {
-			switch of.Type {
-			case "json_object":
-				return &schemaSpec{Kind: "json_object"}
-			case "json_schema":
-				if of.JSONSchema != nil {
-					return &schemaSpec{
-						Kind:   "json_schema",
-						Name:   of.JSONSchema.Name,
-						Schema: of.JSONSchema.Schema,
-						Strict: of.JSONSchema.Strict,
-					}
-				}
-				return &schemaSpec{
-					Kind:   "json_schema",
-					Name:   of.Name,
-					Schema: of.Schema,
-					Strict: of.Strict,
-				}
+		if json.Unmarshal(raw, &obj) != nil {
+			continue
+		}
+		switch obj.Type {
+		case "json_object":
+			return &schemaSpec{Kind: "json_object"}
+		case "json_schema":
+			if obj.JSONSchema != nil {
+				return &schemaSpec{Kind: "json_schema", Name: obj.JSONSchema.Name, Schema: obj.JSONSchema.Schema, Strict: obj.JSONSchema.Strict}
 			}
+			return &schemaSpec{Kind: "json_schema", Name: obj.Name, Schema: obj.Schema, Strict: obj.Strict}
 		}
 	}
 	if r.ResponseMimeType == "application/json" || len(r.ResponseSchema) > 0 {
 		if len(r.ResponseSchema) > 0 {
-			return &schemaSpec{
-				Kind:   "json_schema",
-				Name:   "response",
-				Schema: r.ResponseSchema,
-			}
+			return &schemaSpec{Kind: "json_schema", Name: "response", Schema: r.ResponseSchema}
 		}
 		return &schemaSpec{Kind: "json_object"}
 	}
 	return nil
 }
 
-func buildChatResponseFormat(r *Request) json.RawMessage {
-	if len(r.ResponseFormat) > 0 {
-		return r.ResponseFormat
-	}
-	spec := extractSchemaSpec(r)
-	if spec == nil {
-		return nil
-	}
-	if spec.Kind == "json_object" {
-		return json.RawMessage(`{"type":"json_object"}`)
-	}
-	name := spec.Name
-	if name == "" {
-		name = "response"
-	}
-	schema := spec.Schema
-	if len(schema) == 0 {
-		schema = json.RawMessage(`{"type":"object"}`)
-	}
-	b, _ := json.Marshal(struct {
-		Type       string `json:"type"`
-		JSONSchema struct {
-			Name   string          `json:"name"`
-			Schema json.RawMessage `json:"schema"`
-			Strict *bool           `json:"strict,omitempty"`
-		} `json:"json_schema"`
-	}{
-		Type: "json_schema",
-		JSONSchema: struct {
-			Name   string          `json:"name"`
-			Schema json.RawMessage `json:"schema"`
-			Strict *bool           `json:"strict,omitempty"`
-		}{Name: name, Schema: schema, Strict: spec.Strict},
-	})
-	return b
-}
-
-func buildAnthropicOutputFormat(r *Request) json.RawMessage {
-	if len(r.OutputFormat) > 0 {
-		return r.OutputFormat
-	}
-	spec := extractSchemaSpec(r)
-	if spec == nil {
-		return nil
-	}
-	if spec.Kind == "json_object" {
-		return json.RawMessage(`{"type":"json_object"}`)
-	}
-	schema := spec.Schema
-	if len(schema) == 0 {
-		schema = json.RawMessage(`{"type":"object"}`)
-	}
-	b, _ := json.Marshal(struct {
-		Type   string          `json:"type"`
-		Schema json.RawMessage `json:"schema"`
-	}{
-		Type:   "json_schema",
-		Schema: schema,
-	})
-	return b
-}
-
-func buildResponsesTextFormat(r *Request) json.RawMessage {
-	if len(r.OutputFormat) > 0 {
-		var of struct {
-			Type   string          `json:"type"`
-			Name   string          `json:"name"`
-			Schema json.RawMessage `json:"schema"`
+func buildSchemaEnvelope(r *Request, proto string) json.RawMessage {
+	switch proto {
+	case PChat:
+		if len(r.ResponseFormat) > 0 {
+			return r.ResponseFormat
 		}
-		if json.Unmarshal(r.OutputFormat, &of) == nil && of.Type == "json_schema" && of.Name == "" && len(of.Schema) > 0 {
-			b, _ := json.Marshal(struct {
+	case PAnthropic:
+		if len(r.OutputFormat) > 0 {
+			return r.OutputFormat
+		}
+	case PResponses:
+		if len(r.OutputFormat) > 0 {
+			var of struct {
 				Type   string          `json:"type"`
 				Name   string          `json:"name"`
 				Schema json.RawMessage `json:"schema"`
-			}{
-				Type:   "json_schema",
-				Name:   "response",
-				Schema: of.Schema,
-			})
-			return b
+			}
+			if json.Unmarshal(r.OutputFormat, &of) == nil && of.Type == "json_schema" && of.Name == "" && len(of.Schema) > 0 {
+				return mustJSON(map[string]any{"type": "json_schema", "name": "response", "schema": of.Schema})
+			}
+			return r.OutputFormat
 		}
-		return r.OutputFormat
 	}
 	spec := extractSchemaSpec(r)
 	if spec == nil {
@@ -1272,19 +1073,29 @@ func buildResponsesTextFormat(r *Request) json.RawMessage {
 	if len(schema) == 0 {
 		schema = json.RawMessage(`{"type":"object"}`)
 	}
-	b, _ := json.Marshal(struct {
-		Type   string          `json:"type"`
-		Name   string          `json:"name"`
-		Schema json.RawMessage `json:"schema"`
-		Strict *bool           `json:"strict,omitempty"`
-	}{
-		Type:   "json_schema",
-		Name:   name,
-		Schema: schema,
-		Strict: spec.Strict,
-	})
-	return b
+	switch proto {
+	case PChat:
+		inner := map[string]any{"name": name, "schema": schema}
+		if spec.Strict != nil {
+			inner["strict"] = spec.Strict
+		}
+		return mustJSON(map[string]any{"type": "json_schema", "json_schema": inner})
+	case PAnthropic:
+		return mustJSON(map[string]any{"type": "json_schema", "schema": schema})
+	default:
+		out := map[string]any{"type": "json_schema", "name": name, "schema": schema}
+		if spec.Strict != nil {
+			out["strict"] = spec.Strict
+		}
+		return mustJSON(out)
+	}
 }
+
+func buildChatResponseFormat(r *Request) json.RawMessage { return buildSchemaEnvelope(r, PChat) }
+func buildAnthropicOutputFormat(r *Request) json.RawMessage {
+	return buildSchemaEnvelope(r, PAnthropic)
+}
+func buildResponsesTextFormat(r *Request) json.RawMessage { return buildSchemaEnvelope(r, PResponses) }
 
 func buildGeminiResponseSchema(r *Request) (string, json.RawMessage) {
 	if r.ResponseMimeType != "" || len(r.ResponseSchema) > 0 {
@@ -1345,32 +1156,22 @@ func stopSequencesArray(raw json.RawMessage) json.RawMessage {
 	}
 	var s string
 	if json.Unmarshal(raw, &s) == nil {
-		b, _ := json.Marshal([]string{s})
-		return b
+		return mustJSON([]string{s})
 	}
 	return raw
 }
 
 func geminiToolConfigOf(tc any) *gToolConfig {
-	if tc == nil {
+	intent, name := toolChoiceIntent(tc)
+	mode := map[string]string{"auto": "AUTO", "none": "NONE", "any": "ANY", "tool": "ANY"}[intent]
+	if mode == "" {
 		return nil
 	}
-	intent, name := toolChoiceIntent(tc)
-	switch intent {
-	case "auto":
-		return &gToolConfig{FunctionCallingConfig: &gFuncCallingCfg{Mode: "AUTO"}}
-	case "none":
-		return &gToolConfig{FunctionCallingConfig: &gFuncCallingCfg{Mode: "NONE"}}
-	case "any":
-		return &gToolConfig{FunctionCallingConfig: &gFuncCallingCfg{Mode: "ANY"}}
-	case "tool":
-		cfg := &gFuncCallingCfg{Mode: "ANY"}
-		if name != "" {
-			cfg.AllowedFunctionNames = []string{name}
-		}
-		return &gToolConfig{FunctionCallingConfig: cfg}
+	cfg := &gFuncCallingCfg{Mode: mode}
+	if intent == "tool" && name != "" {
+		cfg.AllowedFunctionNames = []string{name}
 	}
-	return nil
+	return &gToolConfig{FunctionCallingConfig: cfg}
 }
 
 func toolChoiceFromGemini(cfg *gToolConfig) any {
@@ -1385,41 +1186,34 @@ func toolChoiceFromGemini(cfg *gToolConfig) any {
 		return "none"
 	case "ANY":
 		if len(fc.AllowedFunctionNames) == 1 {
-			return map[string]any{
-				"type":     "function",
-				"function": map[string]any{"name": fc.AllowedFunctionNames[0]},
-			}
+			return map[string]any{"type": "function", "function": map[string]any{"name": fc.AllowedFunctionNames[0]}}
 		}
 		return "required"
 	}
 	return nil
 }
 
-func toolChoiceIntent(tc any) (intent, toolName string) {
+func toolChoiceIntent(tc any) (string, string) {
 	switch v := tc.(type) {
 	case string:
-		switch v {
-		case "auto":
-			return "auto", ""
-		case "none":
-			return "none", ""
-		case "required":
+		if v == "auto" || v == "none" {
+			return v, ""
+		}
+		if v == "required" {
 			return "any", ""
 		}
 	case map[string]any:
 		t, _ := v["type"].(string)
 		switch t {
-		case "auto":
-			return "auto", ""
-		case "none":
-			return "none", ""
+		case "auto", "none":
+			return t, ""
 		case "any", "required":
 			return "any", ""
 		case "tool":
 			name, _ := v["name"].(string)
 			return "tool", name
 		case "function":
-			if name, ok := v["name"].(string); ok && name != "" {
+			if name, _ := v["name"].(string); name != "" {
 				return "tool", name
 			}
 			if fn, ok := v["function"].(map[string]any); ok {
@@ -1440,29 +1234,30 @@ func mergeUsage(dst **Usage, src *Usage) {
 		*dst = &cp
 		return
 	}
+	d := *dst
 	if src.Prompt > 0 {
-		(*dst).Prompt = src.Prompt
+		d.Prompt = src.Prompt
 	}
 	if src.Completion > 0 {
-		(*dst).Completion = src.Completion
+		d.Completion = src.Completion
 	}
 	if src.CachedRead > 0 {
-		(*dst).CachedRead = src.CachedRead
+		d.CachedRead = src.CachedRead
 	}
 	if src.CachedWrite > 0 {
-		(*dst).CachedWrite = src.CachedWrite
+		d.CachedWrite = src.CachedWrite
 	}
 	if src.Reasoning > 0 {
-		(*dst).Reasoning = src.Reasoning
+		d.Reasoning = src.Reasoning
 	}
 	if src.Protocol != "" {
-		(*dst).Protocol = src.Protocol
+		d.Protocol = src.Protocol
 	}
 	if src.Served != "" {
-		(*dst).Served = src.Served
+		d.Served = src.Served
 	}
 	if src.Counted {
-		(*dst).Counted = true
+		d.Counted = true
 	}
 }
 
@@ -1544,13 +1339,7 @@ func writeJSONString(buf *bytes.Buffer, s string) {
 	buf.Write(appendJSONString(tmp, s))
 }
 
-func validJSONObject(s string) json.RawMessage {
-	trimmed := strings.TrimSpace(s)
-	if len(trimmed) >= 2 && trimmed[0] == '{' && trimmed[len(trimmed)-1] == '}' && json.Valid([]byte(trimmed)) {
-		return json.RawMessage(trimmed)
-	}
-	return json.RawMessage("{}")
-}
+func validJSONObject(s string) json.RawMessage { return json.RawMessage(appendValidObjBytes(nil, s)) }
 
 func parseDataURI(u string) (mime, data string, ok bool) {
 	if !strings.HasPrefix(u, "data:") {
@@ -1602,12 +1391,33 @@ func firstNonSpace(b []byte) byte {
 	return 0
 }
 
+func resolveReasoning(r *Request) string {
+	if r.Reasoning != "" {
+		return r.Reasoning
+	}
+	if r.ThinkingLevel != "" {
+		return normThinkingLevel(r.ThinkingLevel)
+	}
+	if r.ThinkingBudget > 0 {
+		return budgetToEffort(r.ThinkingBudget)
+	}
+	return ""
+}
+
+func unmarshalKeepRaw[T any](data []byte, raw *json.RawMessage, dst *T) error {
+	if err := json.Unmarshal(data, dst); err != nil {
+		return err
+	}
+	*raw = append([]byte(nil), data...)
+	return nil
+}
+
 func estimateBuildBytes(r *Request) int {
 	total := len(r.Model) + len(r.User) + len(r.CacheKey) + len(r.ServiceTier) +
 		len(r.Stop) + len(r.ResponseFormat) + len(r.OutputFormat) +
 		len(r.ResponseSchema) + len(r.Metadata) + len(r.SafetySettings)
 	for _, t := range r.Tools {
-		total += len(t.Name) + len(t.Description) + len(t.Schema) + 64
+		total += len(t.Name) + len(t.Description) + len(t.Schema) + len(t.Raw) + len(t.CacheControl) + 64
 	}
 	for _, p := range r.System {
 		total += len(p.Text) + len(p.CacheControl) + 48
@@ -1615,41 +1425,35 @@ func estimateBuildBytes(r *Request) int {
 	for _, m := range r.Messages {
 		total += 48
 		for _, p := range m.Parts {
-			total += len(p.Text) + len(p.Signature) +
-				len(p.Call.ID) + len(p.Call.Name) + len(p.Call.Arguments) +
-				len(p.Result.ID) + len(p.Result.Name) + len(p.Result.Content) +
-				len(p.CacheControl) + 64
+			total += len(p.Text) + len(p.Signature) + len(p.Call.ID) + len(p.Call.Name) + len(p.Call.Arguments) +
+				len(p.Result.ID) + len(p.Result.Name) + len(p.Result.Content) + len(p.CacheControl) + len(p.ServerRaw) + 64
 			if p.Image != nil {
 				total += len(p.Image.URL) + len(p.Image.Data) + len(p.Image.MimeType) + 64
 			}
 			if p.Media != nil {
 				total += len(p.Media.Data) + len(p.Media.URL) + len(p.Media.FileID) + len(p.Media.Filename) + len(p.Media.MimeType) + 96
 			}
-			total += len(p.ServerRaw)
 		}
-	}
-	for _, t := range r.Tools {
-		total += len(t.Raw) + len(t.CacheControl)
 	}
 	return total + total>>3 + total>>4 + 256
 }
 
 func normBuiltinToolType(raw string) string {
-	switch {
-	case raw == "web_search" || raw == "web_search_preview" || raw == "$web_search" ||
-		strings.HasPrefix(raw, "web_search_") || raw == "googleSearch" || raw == "google_search":
+	switch raw {
+	case "web_search", "web_search_preview", "$web_search", "googleSearch", "google_search":
 		return "web_search"
-	case raw == "code_interpreter" || raw == "codeExecution" || raw == "code_execution":
+	case "code_interpreter", "codeExecution", "code_execution":
 		return "code_interpreter"
-	case raw == "urlContext" || raw == "url_context" || raw == "web_fetch":
-		if raw == "web_fetch" {
-			return "web_fetch"
-		}
+	case "urlContext", "url_context":
 		return "url_context"
-	case raw == "googleMaps" || raw == "google_maps":
+	case "googleMaps", "google_maps":
 		return "google_maps"
-	case raw == "file_search" || raw == "mcp" || raw == "shell" || raw == "apply_patch" || raw == "image_generation":
+	case "file_search", "mcp", "shell", "apply_patch", "image_generation", "web_fetch":
 		return raw
+	}
+	switch {
+	case strings.HasPrefix(raw, "web_search_"):
+		return "web_search"
 	case strings.HasPrefix(raw, "web_fetch"):
 		return "web_fetch"
 	case strings.HasPrefix(raw, "bash"):
@@ -1658,81 +1462,11 @@ func normBuiltinToolType(raw string) string {
 		return "text_editor"
 	case strings.HasPrefix(raw, "computer"):
 		return "computer"
-	default:
-		return raw
 	}
+	return raw
 }
 
-func appendJSONFieldKey(b []byte, key string, first *bool) []byte {
-	if !*first {
-		b = append(b, ',')
-	} else {
-		*first = false
-	}
-	b = appendJSONString(b, key)
-	return append(b, ':')
-}
-
-func appendJSONStringField(b []byte, key, val string, first *bool) []byte {
-	b = appendJSONFieldKey(b, key, first)
-	return appendJSONString(b, val)
-}
-
-func appendJSONIntField(b []byte, key string, v *int, first *bool) []byte {
-	if v == nil {
-		return b
-	}
-	b = appendJSONFieldKey(b, key, first)
-	return strconv.AppendInt(b, int64(*v), 10)
-}
-
-func appendJSONIntValField(b []byte, key string, v int, first *bool) []byte {
-	b = appendJSONFieldKey(b, key, first)
-	return strconv.AppendInt(b, int64(v), 10)
-}
-
-func appendJSONFloatField(b []byte, key string, v *float64, first *bool) ([]byte, error) {
-	if v == nil {
-		return b, nil
-	}
-	if math.IsNaN(*v) || math.IsInf(*v, 0) {
-		return nil, errors.New("json: unsupported value: NaN or Inf")
-	}
-	b = appendJSONFieldKey(b, key, first)
-	return strconv.AppendFloat(b, *v, 'g', -1, 64), nil
-}
-
-func appendJSONBoolField(b []byte, key string, v *bool, first *bool) []byte {
-	if v == nil {
-		return b
-	}
-	return appendJSONBoolValField(b, key, *v, first)
-}
-
-func appendJSONBoolValField(b []byte, key string, v bool, first *bool) []byte {
-	b = appendJSONFieldKey(b, key, first)
-	return strconv.AppendBool(b, v)
-}
-
-func appendJSONRawField(b []byte, key string, raw json.RawMessage, first *bool) []byte {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || !json.Valid(trimmed) {
-		return b
-	}
-	b = appendJSONFieldKey(b, key, first)
-	return append(b, trimmed...)
-}
-
-func appendJSONMarshalField(b []byte, key string, v any, first *bool) ([]byte, error) {
-	raw, err := json.Marshal(v)
-	if err != nil {
-		return b, err
-	}
-	b = appendJSONFieldKey(b, key, first)
-	return append(b, raw...), nil
-}
-
-func appendJSONValidObject(b []byte, s string) []byte {
+func appendValidObjBytes(b []byte, s string) []byte {
 	trimmed := strings.TrimSpace(s)
 	if len(trimmed) >= 2 && trimmed[0] == '{' && trimmed[len(trimmed)-1] == '}' && json.Valid([]byte(trimmed)) {
 		return append(b, trimmed...)
@@ -1740,90 +1474,37 @@ func appendJSONValidObject(b []byte, s string) []byte {
 	return append(b, "{}"...)
 }
 
-func appendJSONValidObjectOrWrap(b []byte, s string) []byte {
-	trimmed := strings.TrimSpace(s)
-	if len(trimmed) >= 2 && trimmed[0] == '{' && trimmed[len(trimmed)-1] == '}' && json.Valid([]byte(trimmed)) {
-		return append(b, trimmed...)
-	}
-	b = append(b, `{"result":`...)
-	b = appendJSONString(b, s)
-	return append(b, '}')
-}
-
 // unwrapSingleResultJSON extracts the string value of a single-key
 // {"result":"..."} JSON object without allocating a map.
 func unwrapSingleResultJSON(data []byte) (string, bool) {
-	start := 0
-	end := len(data) - 1
-	for start <= end && isJSONSpace(data[start]) {
-		start++
-	}
-	for end > start && isJSONSpace(data[end]) {
+	i, end := jsonSkipWS(data, 0), len(data)
+	for end > i && isJSONSpace(data[end-1]) {
 		end--
 	}
-	if end-start < 12 || data[start] != '{' || data[end] != '}' {
+	if end-i < 12 || data[i] != '{' || data[end-1] != '}' {
 		return "", false
 	}
-	p := start + 1
-	for p < end && isJSONSpace(data[p]) {
-		p++
-	}
-	const key = `"result"`
-	if p+len(key) > end || string(data[p:p+len(key)]) != key {
+	i = jsonSkipWS(data, i+1)
+	if i+8 > end-1 || string(data[i:i+8]) != `"result"` {
 		return "", false
 	}
-	p += len(key)
-	for p < end && isJSONSpace(data[p]) {
-		p++
-	}
-	if p >= end || data[p] != ':' {
+	i = jsonSkipWS(data, i+8)
+	if i >= end-1 || data[i] != ':' {
 		return "", false
 	}
-	p++
-	for p < end && isJSONSpace(data[p]) {
-		p++
-	}
-	if p >= end || data[p] != '"' {
-		return "", false
-	}
-	quoteStart := p
-	p++
-	strStart := p
-	hasEsc := false
-	for p < end && data[p] != '"' {
-		if data[p] < 0x20 {
-			return "", false
-		}
-		if data[p] == '\\' {
-			hasEsc = true
-			p += 2
-			continue
-		}
-		p++
-	}
-	if p >= end || data[p] != '"' {
-		return "", false
-	}
-	strEnd := p
-	p++
-	for p < end && isJSONSpace(data[p]) {
-		p++
-	}
-	if p != end {
+	i = jsonSkipWS(data, i+1)
+	raw, hasEsc, next, ok := jsonScanString(data[:end-1], i)
+	if !ok || jsonSkipWS(data[:end-1], next) != end-1 {
 		return "", false
 	}
 	if !hasEsc {
-		return string(data[strStart:strEnd]), true
+		return string(raw), true
 	}
-	var s string
-	if json.Unmarshal(data[quoteStart:strEnd+1], &s) != nil {
-		return "", false
-	}
-	return s, true
+	return jsonDecodeString(data[i:next])
 }
 
-func normFinish(raw string) string {
-	switch raw {
+func normFinishBytes(raw []byte) string {
+	switch string(raw) {
 	case "":
 		return ""
 	case "stop", "end_turn", "STOP", "completed":
@@ -1837,19 +1518,15 @@ func normFinish(raw string) string {
 	case "error", "failed":
 		return "error"
 	}
-	return raw
+	return string(raw)
 }
 
+func normFinish(raw string) string { return normFinishBytes([]byte(raw)) }
+
 func chatFinishOf(f string) string {
-	switch f {
-	case "", "stop", "end_turn", "STOP", "completed":
-		return "stop"
-	case "length", "max_tokens", "MAX_TOKENS", "incomplete":
-		return "length"
-	case "tool_calls", "tool_use":
-		return "tool_calls"
-	case "content_filter", "SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII", "refusal":
-		return "content_filter"
+	switch normFinish(f) {
+	case "length", "tool_calls", "content_filter":
+		return normFinish(f)
 	}
 	return "stop"
 }
@@ -1883,10 +1560,10 @@ func geminiFinishOf(f string) string {
 }
 
 func responsesStatusOf(f string) string {
-	switch f {
-	case "length", "max_tokens", "MAX_TOKENS", "incomplete":
+	switch normFinish(f) {
+	case "length":
 		return "incomplete"
-	case "error", "failed":
+	case "error":
 		return "failed"
 	}
 	return "completed"
@@ -1900,46 +1577,28 @@ func convertToolChoice(tc any, targetProto string) any {
 	if intent == "" {
 		return tc
 	}
-	switch targetProto {
-	case PChat:
-		switch intent {
-		case "auto":
-			return "auto"
-		case "none":
-			return "none"
-		case "any":
-			return "required"
-		case "tool":
-			if toolName != "" {
-				return map[string]any{"type": "function", "function": map[string]any{"name": toolName}}
-			}
-		}
-	case PResponses:
-		switch intent {
-		case "auto":
-			return "auto"
-		case "none":
-			return "none"
-		case "any":
-			return "required"
-		case "tool":
-			if toolName != "" {
-				return map[string]any{"type": "function", "name": toolName}
-			}
-		}
-	case PAnthropic:
-		switch intent {
-		case "auto":
-			return map[string]any{"type": "auto"}
-		case "none":
-			return map[string]any{"type": "none"}
-		case "any":
-			return map[string]any{"type": "any"}
-		case "tool":
+	if targetProto == PAnthropic {
+		if intent == "tool" {
 			if toolName != "" {
 				return map[string]any{"type": "tool", "name": toolName}
 			}
+			return tc
 		}
+		return map[string]any{"type": intent}
+	}
+	switch intent {
+	case "auto", "none":
+		return intent
+	case "any":
+		return "required"
+	case "tool":
+		if toolName == "" {
+			return tc
+		}
+		if targetProto == PResponses {
+			return map[string]any{"type": "function", "name": toolName}
+		}
+		return map[string]any{"type": "function", "function": map[string]any{"name": toolName}}
 	}
 	return tc
 }

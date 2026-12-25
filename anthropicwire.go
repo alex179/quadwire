@@ -36,47 +36,6 @@ type aBlock struct {
 	CacheControl json.RawMessage `json:"cache_control,omitempty"`
 }
 
-type aMsg struct {
-	Role    string          `json:"role"`
-	Content json.RawMessage `json:"content"`
-}
-
-type aTool struct {
-	Name        string          `json:"name"`
-	Description string          `json:"description,omitempty"`
-	InputSchema json.RawMessage `json:"input_schema,omitempty"`
-}
-
-type aThinking struct {
-	Type         string `json:"type"`
-	BudgetTokens int    `json:"budget_tokens"`
-}
-
-type aReq struct {
-	Model         string          `json:"model"`
-	System        json.RawMessage `json:"system,omitempty"`
-	Messages      []aMsg          `json:"messages"`
-	Tools         []aTool         `json:"tools,omitempty"`
-	ToolChoice    any             `json:"tool_choice,omitempty"`
-	Thinking      *aThinking      `json:"thinking,omitempty"`
-	MaxTokens     int             `json:"max_tokens"`
-	StopSequences json.RawMessage `json:"stop_sequences,omitempty"`
-	Temperature   *float64        `json:"temperature,omitempty"`
-	TopP          *float64        `json:"top_p,omitempty"`
-	TopK          *int            `json:"top_k,omitempty"`
-	OutputConfig  *struct {
-		Format json.RawMessage `json:"format,omitempty"`
-		Effort string          `json:"effort,omitempty"`
-	} `json:"output_config,omitempty"`
-	MCPServers        json.RawMessage `json:"mcp_servers,omitempty"`
-	Container         string          `json:"container,omitempty"`
-	Metadata          json.RawMessage `json:"metadata,omitempty"`
-	ServiceTier       string          `json:"service_tier,omitempty"`
-	ContextManagement json.RawMessage `json:"context_management,omitempty"`
-	Speed             string          `json:"speed,omitempty"`
-	Stream            bool            `json:"stream,omitempty"`
-}
-
 // Single-pass parse structs used by parseAnthropic to avoid intermediate json.RawMessage copies.
 type aParseToolContent struct {
 	text string
@@ -136,13 +95,7 @@ type aParseTool struct {
 
 func (t *aParseTool) UnmarshalJSON(data []byte) error {
 	type alias aParseTool
-	var a alias
-	if err := json.Unmarshal(data, &a); err != nil {
-		return err
-	}
-	*t = aParseTool(a)
-	t.Raw = append([]byte(nil), data...)
-	return nil
+	return unmarshalKeepRaw(data, &t.Raw, (*alias)(t))
 }
 
 type aThinkingOpt struct {
@@ -204,33 +157,6 @@ type aUsage struct {
 	CacheCreationInputTokens int `json:"cache_creation_input_tokens,omitempty"`
 }
 
-type aStreamEvent struct {
-	Type    string `json:"type"`
-	Index   int    `json:"index"`
-	Message *struct {
-		ID    string  `json:"id"`
-		Usage *aUsage `json:"usage"`
-	} `json:"message,omitempty"`
-	ContentBlock *struct {
-		Type string `json:"type"`
-		ID   string `json:"id"`
-		Name string `json:"name"`
-	} `json:"content_block,omitempty"`
-	Delta *struct {
-		Type        string `json:"type"`
-		Text        string `json:"text"`
-		Thinking    string `json:"thinking"`
-		Signature   string `json:"signature"`
-		PartialJSON string `json:"partial_json"`
-		StopReason  string `json:"stop_reason"`
-	} `json:"delta,omitempty"`
-	Usage *aUsage `json:"usage,omitempty"`
-	Error *struct {
-		Message string `json:"message"`
-		Type    string `json:"type"`
-	} `json:"error,omitempty"`
-}
-
 func parseAnthropicUsage(u *aUsage) Usage {
 	return Usage{
 		Prompt:      u.InputTokens,
@@ -261,8 +187,8 @@ func parseAnthropic(body []byte) (*Request, error) {
 		return nil, err
 	}
 	req := &Request{
-		Model:       r.Model,
-		Stream:      r.Stream,
+		Model:             r.Model,
+		Stream:            r.Stream,
 		MaxTokens:         r.MaxTokens,
 		Stop:              r.StopSequences,
 		Temperature:       r.Temperature,
@@ -420,22 +346,12 @@ func anthropicMsgHasBlocks(parts []Part) bool {
 	return false
 }
 
-func appendAnthropicTextBlock(buf []byte, text string, cacheControl json.RawMessage, first *bool) []byte {
-	if !*first {
-		buf = append(buf, ',')
-	} else {
-		*first = false
-	}
-	buf = append(buf, `{"type":"text"`...)
-	if text != "" {
-		buf = append(buf, `,"text":`...)
-		buf = appendJSONString(buf, text)
-	}
-	if cc := bytes.TrimSpace(cacheControl); len(cc) > 0 && json.Valid(cc) {
-		buf = append(buf, `,"cache_control":`...)
-		buf = append(buf, cc...)
-	}
-	return append(buf, '}')
+func appendAnthropicTextBlock(j *jb, text string, cacheControl json.RawMessage) {
+	j.elemObj()
+	j.kvAlways("type", "text")
+	j.kv("text", text)
+	j.kvCC(cacheControl)
+	j.b = append(j.b, '}')
 }
 
 func buildAnthropic(r *Request) ([]byte, error) {
@@ -461,66 +377,43 @@ func buildAnthropic(r *Request) ([]byte, error) {
 		maxTokens = budget + 1024
 	}
 
-	buf := make([]byte, 0, estimateBuildBytes(r))
-	buf = append(buf, '{')
-	first := true
-	buf = appendJSONStringField(buf, "model", r.Model, &first)
+	j := newJB(estimateBuildBytes(r))
+	j.b = append(j.b, '{')
+	j.kvAlways("model", r.Model)
 
-	// Collect top-level system text blocks plus system/developer messages.
-	hasSys := false
-	for _, p := range r.System {
-		if p.Kind == KText && p.Text != "" {
-			hasSys = true
-			break
-		}
-	}
+	hasSys := chatJoinText(r.System) != ""
 	if !hasSys {
 		for _, m := range r.Messages {
-			if m.Role == "system" || m.Role == "developer" {
-				for _, p := range m.Parts {
-					if p.Kind == KText && p.Text != "" {
-						hasSys = true
-						break
-					}
-				}
-				if hasSys {
-					break
-				}
+			if (m.Role == "system" || m.Role == "developer") && chatJoinText(m.Parts) != "" {
+				hasSys = true
+				break
 			}
 		}
 	}
 	if hasSys {
-		buf = appendJSONFieldKey(buf, "system", &first)
-		buf = append(buf, '[')
-		sysFirst := true
+		j.openArr("system")
 		for _, p := range r.System {
 			if p.Kind == KText && p.Text != "" {
-				buf = appendAnthropicTextBlock(buf, p.Text, p.CacheControl, &sysFirst)
+				appendAnthropicTextBlock(&j, p.Text, p.CacheControl)
 			}
 		}
 		for _, m := range r.Messages {
 			if m.Role == "system" || m.Role == "developer" {
 				for _, p := range m.Parts {
 					if p.Kind == KText && p.Text != "" {
-						buf = appendAnthropicTextBlock(buf, p.Text, p.CacheControl, &sysFirst)
+						appendAnthropicTextBlock(&j, p.Text, p.CacheControl)
 					}
 				}
 			}
 		}
-		buf = append(buf, ']')
+		j.b = append(j.b, ']')
 	}
 
-	buf = appendJSONFieldKey(buf, "messages", &first)
-	buf = append(buf, '[')
+	j.openArr("messages")
 	prevRole := ""
-	msgFirst := true
 	msgOpen := false
-	blockFirst := true
 	for _, m := range r.Messages {
-		if m.Role == "system" || m.Role == "developer" {
-			continue
-		}
-		if !anthropicMsgHasBlocks(m.Parts) {
+		if m.Role == "system" || m.Role == "developer" || !anthropicMsgHasBlocks(m.Parts) {
 			continue
 		}
 		role := m.Role
@@ -528,61 +421,44 @@ func buildAnthropic(r *Request) ([]byte, error) {
 			role = "user"
 		}
 		if msgOpen && role != prevRole {
-			buf = append(buf, "]}"...)
+			j.b = append(j.b, "]}"...)
 			msgOpen = false
 		}
 		if !msgOpen {
-			if !msgFirst {
-				buf = append(buf, ',')
-			} else {
-				msgFirst = false
-			}
-			buf = append(buf, `{"role":`...)
-			buf = appendJSONString(buf, role)
-			buf = append(buf, `,"content":[`...)
+			j.elemObj()
+			j.kvAlways("role", role)
+			j.openArr("content")
 			prevRole = role
 			msgOpen = true
-			blockFirst = true
 		}
 		for _, p := range m.Parts {
 			switch p.Kind {
 			case KText:
 				if p.Text != "" {
-					buf = appendAnthropicTextBlock(buf, p.Text, p.CacheControl, &blockFirst)
+					appendAnthropicTextBlock(&j, p.Text, p.CacheControl)
 				}
 			case KImage:
-				if p.Image == nil {
+				if p.Image == nil || (p.Image.Data == "" && p.Image.URL == "") {
 					continue
 				}
-				if p.Image.Data == "" && p.Image.URL == "" {
-					continue
-				}
-				if !blockFirst {
-					buf = append(buf, ',')
-				} else {
-					blockFirst = false
-				}
-				buf = append(buf, `{"type":"image","source":{"type":`...)
+				j.elemObj()
+				j.kvAlways("type", "image")
+				j.openObj("source")
 				if p.Image.Data != "" {
 					mime := p.Image.MimeType
 					if mime == "" {
 						mime = "image/png"
 					}
-					buf = append(buf, `"base64","media_type":`...)
-					buf = appendJSONString(buf, mime)
-					buf = append(buf, `,"data":`...)
-					buf = appendJSONString(buf, p.Image.Data)
-					buf = append(buf, '}')
+					j.kvAlways("type", "base64")
+					j.kvAlways("media_type", mime)
+					j.kvAlways("data", p.Image.Data)
 				} else {
-					buf = append(buf, `"url","url":`...)
-					buf = appendJSONString(buf, p.Image.URL)
-					buf = append(buf, '}')
+					j.kvAlways("type", "url")
+					j.kvAlways("url", p.Image.URL)
 				}
-				if cc := bytes.TrimSpace(p.CacheControl); len(cc) > 0 && json.Valid(cc) {
-					buf = append(buf, `,"cache_control":`...)
-					buf = append(buf, cc...)
-				}
-				buf = append(buf, '}')
+				j.b = append(j.b, '}')
+				j.kvCC(p.CacheControl)
+				j.b = append(j.b, '}')
 			case KMedia:
 				if p.Media == nil {
 					continue
@@ -593,245 +469,145 @@ func buildAnthropic(r *Request) ([]byte, error) {
 				if p.Media.Data == "" && p.Media.URL == "" && p.Media.FileID == "" {
 					continue
 				}
-				if !blockFirst {
-					buf = append(buf, ',')
-				} else {
-					blockFirst = false
-				}
 				mime := p.Media.MimeType
 				if mime == "" {
 					mime = "application/pdf"
 				}
-				buf = append(buf, `{"type":"document","source":{"type":`...)
+				j.elemObj()
+				j.kvAlways("type", "document")
+				j.openObj("source")
 				switch {
 				case p.Media.Data != "":
-					buf = append(buf, `"base64","media_type":`...)
-					buf = appendJSONString(buf, mime)
-					buf = append(buf, `,"data":`...)
-					buf = appendJSONString(buf, p.Media.Data)
-					buf = append(buf, '}')
+					j.kvAlways("type", "base64")
+					j.kvAlways("media_type", mime)
+					j.kvAlways("data", p.Media.Data)
 				case p.Media.FileID != "":
-					buf = append(buf, `"file","file_id":`...)
-					buf = appendJSONString(buf, p.Media.FileID)
-					buf = append(buf, '}')
+					j.kvAlways("type", "file")
+					j.kvAlways("file_id", p.Media.FileID)
 				default:
-					buf = append(buf, `"url","url":`...)
-					buf = appendJSONString(buf, p.Media.URL)
-					buf = append(buf, '}')
+					j.kvAlways("type", "url")
+					j.kvAlways("url", p.Media.URL)
 				}
-				if p.Media.Filename != "" {
-					buf = append(buf, `,"title":`...)
-					buf = appendJSONString(buf, p.Media.Filename)
-				}
-				if cc := bytes.TrimSpace(p.CacheControl); len(cc) > 0 && json.Valid(cc) {
-					buf = append(buf, `,"cache_control":`...)
-					buf = append(buf, cc...)
-				}
-				buf = append(buf, '}')
+				j.b = append(j.b, '}')
+				j.kv("title", p.Media.Filename)
+				j.kvCC(p.CacheControl)
+				j.b = append(j.b, '}')
 			case KToolResult:
-				if !blockFirst {
-					buf = append(buf, ',')
-				} else {
-					blockFirst = false
-				}
-				buf = append(buf, `{"type":"tool_result"`...)
-				if p.Result.ID != "" {
-					buf = append(buf, `,"tool_use_id":`...)
-					buf = appendJSONString(buf, p.Result.ID)
-				}
-				buf = append(buf, `,"content":`...)
-				buf = appendJSONString(buf, p.Result.Content)
+				j.elemObj()
+				j.kvAlways("type", "tool_result")
+				j.kv("tool_use_id", p.Result.ID)
+				j.kvAlways("content", p.Result.Content)
 				if p.Result.IsError {
-					buf = append(buf, `,"is_error":true`...)
+					j.kvBool("is_error", true)
 				}
-				if cc := bytes.TrimSpace(p.CacheControl); len(cc) > 0 && json.Valid(cc) {
-					buf = append(buf, `,"cache_control":`...)
-					buf = append(buf, cc...)
-				}
-				buf = append(buf, '}')
+				j.kvCC(p.CacheControl)
+				j.b = append(j.b, '}')
 			case KThinking:
-				if !blockFirst {
-					buf = append(buf, ',')
-				} else {
-					blockFirst = false
-				}
-				sig := ""
+				j.elemObj()
+				j.kvAlways("type", "thinking")
+				j.kv("thinking", p.Text)
 				if p.SignedBy == "" || p.SignedBy == PAnthropic {
-					sig = p.Signature
+					j.kv("signature", p.Signature)
 				}
-				buf = append(buf, `{"type":"thinking"`...)
-				if p.Text != "" {
-					buf = append(buf, `,"thinking":`...)
-					buf = appendJSONString(buf, p.Text)
-				}
-				if sig != "" {
-					buf = append(buf, `,"signature":`...)
-					buf = appendJSONString(buf, sig)
-				}
-				buf = append(buf, '}')
+				j.b = append(j.b, '}')
 			case KServerBlock:
 				if p.SealedBy != "" && p.SealedBy != PAnthropic {
 					continue
 				}
-				if p.ServerType != "" && len(p.ServerRaw) > 0 && json.Valid(bytes.TrimSpace(p.ServerRaw)) {
-					if !blockFirst {
-						buf = append(buf, ',')
-					} else {
-						blockFirst = false
-					}
-					buf = append(buf, bytes.TrimSpace(p.ServerRaw)...)
+				if raw := bytes.TrimSpace(p.ServerRaw); p.ServerType != "" && len(raw) > 0 && json.Valid(raw) {
+					j.elem()
+					j.b = append(j.b, raw...)
 					continue
 				}
-				if !blockFirst {
-					buf = append(buf, ',')
-				} else {
-					blockFirst = false
-				}
-				buf = append(buf, `{"type":"redacted_thinking"`...)
-				if p.Text != "" {
-					buf = append(buf, `,"data":`...)
-					buf = appendJSONString(buf, p.Text)
-				}
-				buf = append(buf, '}')
+				j.elemObj()
+				j.kvAlways("type", "redacted_thinking")
+				j.kv("data", p.Text)
+				j.b = append(j.b, '}')
 			case KToolCall:
-				if !blockFirst {
-					buf = append(buf, ',')
-				} else {
-					blockFirst = false
-				}
-				buf = append(buf, `{"type":"tool_use"`...)
-				if p.Call.ID != "" {
-					buf = append(buf, `,"id":`...)
-					buf = appendJSONString(buf, p.Call.ID)
-				}
-				if p.Call.Name != "" {
-					buf = append(buf, `,"name":`...)
-					buf = appendJSONString(buf, p.Call.Name)
-				}
-				buf = append(buf, `,"input":`...)
-				buf = appendJSONValidObject(buf, p.Call.Arguments)
-				buf = append(buf, '}')
+				j.elemObj()
+				j.kvAlways("type", "tool_use")
+				j.kv("id", p.Call.ID)
+				j.kv("name", p.Call.Name)
+				j.kvValidObj("input", p.Call.Arguments)
+				j.b = append(j.b, '}')
 			}
 		}
 	}
 	if msgOpen {
-		buf = append(buf, "]}"...)
+		j.b = append(j.b, "]}"...)
 	}
-	buf = append(buf, ']')
+	j.b = append(j.b, ']')
 
 	if len(r.Tools) > 0 {
-		toolsStart := len(buf)
-		buf = appendJSONFieldKey(buf, "tools", &first)
-		buf = append(buf, '[')
+		toolsStart := len(j.b)
+		j.openArr("tools")
 		emittedTools := 0
 		for _, t := range r.Tools {
 			tt := t.Type
 			if tt == "" || tt == "function" || tt == "custom" {
-				if emittedTools > 0 {
-					buf = append(buf, ',')
-				}
+				j.elemObj()
 				emittedTools++
-				buf = append(buf, `{"name":`...)
-				buf = appendJSONString(buf, t.Name)
-				if t.Description != "" {
-					buf = append(buf, `,"description":`...)
-					buf = appendJSONString(buf, t.Description)
-				}
-				if sc := bytes.TrimSpace(t.Schema); len(sc) > 0 && json.Valid(sc) {
-					buf = append(buf, `,"input_schema":`...)
-					buf = append(buf, sc...)
-				}
-				if cc := bytes.TrimSpace(t.CacheControl); len(cc) > 0 && json.Valid(cc) {
-					buf = append(buf, `,"cache_control":`...)
-					buf = append(buf, cc...)
-				}
-				buf = append(buf, '}')
+				j.kvAlways("name", t.Name)
+				j.kv("description", t.Description)
+				j.kvRaw("input_schema", t.Schema)
+				j.kvCC(t.CacheControl)
+				j.b = append(j.b, '}')
 				continue
 			}
-			if t.Vendor == PAnthropic && len(t.Raw) > 0 && json.Valid(bytes.TrimSpace(t.Raw)) {
-				if emittedTools > 0 {
-					buf = append(buf, ',')
-				}
+			if raw := bytes.TrimSpace(t.Raw); t.Vendor == PAnthropic && len(raw) > 0 && json.Valid(raw) {
+				j.elem()
 				emittedTools++
-				buf = append(buf, bytes.TrimSpace(t.Raw)...)
+				j.b = append(j.b, raw...)
 				continue
 			}
 			if normBuiltinToolType(tt) == "web_search" {
-				if emittedTools > 0 {
-					buf = append(buf, ',')
-				}
+				j.elem()
 				emittedTools++
-				buf = append(buf, `{"type":"web_search_20250305","name":"web_search"}`...)
+				j.b = append(j.b, `{"type":"web_search_20250305","name":"web_search"}`...)
 			}
 		}
 		if emittedTools == 0 {
-			buf = buf[:toolsStart]
-			if len(buf) == 1 {
-				first = true
-			}
+			j.b = j.b[:toolsStart]
 		} else {
-			buf = append(buf, ']')
+			j.b = append(j.b, ']')
 		}
 	}
 	if r.ToolChoice != nil {
-		var err error
-		buf, err = appendJSONMarshalField(buf, "tool_choice", convertToolChoice(r.ToolChoice, PAnthropic), &first)
-		if err != nil {
-			return nil, err
-		}
+		j.kvMarshal("tool_choice", convertToolChoice(r.ToolChoice, PAnthropic))
 	}
 	if wantDisabled {
-		buf = appendJSONFieldKey(buf, "thinking", &first)
-		buf = append(buf, `{"type":"disabled"}`...)
+		j.openObj("thinking")
+		j.kvAlways("type", "disabled")
+		j.b = append(j.b, '}')
 	} else if budget > 0 {
-		buf = appendJSONFieldKey(buf, "thinking", &first)
-		buf = append(buf, `{"type":"enabled","budget_tokens":`...)
-		buf = strconv.AppendInt(buf, int64(budget), 10)
-		buf = append(buf, '}')
+		j.openObj("thinking")
+		j.kvAlways("type", "enabled")
+		j.kvInt("budget_tokens", budget)
+		j.b = append(j.b, '}')
 	}
-	buf = appendJSONIntValField(buf, "max_tokens", maxTokens, &first)
-	buf = appendJSONRawField(buf, "stop_sequences", stopSequencesArray(r.Stop), &first)
-	var err error
-	buf, err = appendJSONFloatField(buf, "temperature", r.Temperature, &first)
-	if err != nil {
-		return nil, err
-	}
-	buf, err = appendJSONFloatField(buf, "top_p", r.TopP, &first)
-	if err != nil {
-		return nil, err
-	}
-	buf = appendJSONIntField(buf, "top_k", r.TopK, &first)
+	j.kvInt("max_tokens", maxTokens)
+	j.kvRaw("stop_sequences", stopSequencesArray(r.Stop))
+	j.kvFloatPtr("temperature", r.Temperature)
+	j.kvFloatPtr("top_p", r.TopP)
+	j.kvIntPtr("top_k", r.TopK)
 	fmtJSON := bytes.TrimSpace(buildAnthropicOutputFormat(r))
 	if (len(fmtJSON) > 0 && json.Valid(fmtJSON)) || r.Reasoning != "" {
-		buf = appendJSONFieldKey(buf, "output_config", &first)
-		buf = append(buf, '{')
-		ocFirst := true
-		if len(fmtJSON) > 0 && json.Valid(fmtJSON) {
-			buf = appendJSONFieldKey(buf, "format", &ocFirst)
-			buf = append(buf, fmtJSON...)
-		}
-		if r.Reasoning != "" {
-			buf = appendJSONStringField(buf, "effort", r.Reasoning, &ocFirst)
-		}
-		buf = append(buf, '}')
+		j.openObj("output_config")
+		j.kvRaw("format", fmtJSON)
+		j.kv("effort", r.Reasoning)
+		j.b = append(j.b, '}')
 	}
-	buf = appendJSONRawField(buf, "mcp_servers", r.MCPServers, &first)
-	if r.Container != "" {
-		buf = appendJSONStringField(buf, "container", r.Container, &first)
-	}
-	buf = appendJSONRawField(buf, "metadata", r.Metadata, &first)
-	if r.ServiceTier != "" {
-		buf = appendJSONStringField(buf, "service_tier", r.ServiceTier, &first)
-	}
-	buf = appendJSONRawField(buf, "context_management", r.ContextManagement, &first)
-	if r.Speed != "" {
-		buf = appendJSONStringField(buf, "speed", r.Speed, &first)
-	}
+	j.kvRaw("mcp_servers", r.MCPServers)
+	j.kv("container", r.Container)
+	j.kvRaw("metadata", r.Metadata)
+	j.kv("service_tier", r.ServiceTier)
+	j.kvRaw("context_management", r.ContextManagement)
+	j.kv("speed", r.Speed)
 	if r.Stream {
-		buf = appendJSONBoolValField(buf, "stream", true, &first)
+		j.kvBool("stream", true)
 	}
-	buf = append(buf, '}')
-	return buf, nil
+	j.b = append(j.b, '}')
+	return j.result()
 }
 
 func anthropicAutoBetas(r *Request) []string {
@@ -842,33 +618,29 @@ func anthropicAutoBetas(r *Request) []string {
 	var out []string
 	add := func(b string) {
 		b = strings.TrimSpace(b)
-		if b == "" {
-			return
+		if b != "" {
+			if _, ok := seen[b]; !ok {
+				seen[b] = struct{}{}
+				out = append(out, b)
+			}
 		}
-		if _, ok := seen[b]; ok {
-			return
+	}
+	addCC := func(cc json.RawMessage) {
+		if len(cc) > 0 {
+			add("prompt-caching-2024-07-31")
+			if bytes.Contains(cc, []byte(`"1h"`)) {
+				add("extended-cache-ttl-2025-04-11")
+			}
 		}
-		seen[b] = struct{}{}
-		out = append(out, b)
 	}
 	for _, b := range r.AnthropicBetas {
 		add(b)
 	}
 	for _, p := range r.System {
-		if len(p.CacheControl) > 0 {
-			add("prompt-caching-2024-07-31")
-			if bytes.Contains(p.CacheControl, []byte(`"1h"`)) {
-				add("extended-cache-ttl-2025-04-11")
-			}
-		}
+		addCC(p.CacheControl)
 	}
 	for _, t := range r.Tools {
-		if len(t.CacheControl) > 0 {
-			add("prompt-caching-2024-07-31")
-			if bytes.Contains(t.CacheControl, []byte(`"1h"`)) {
-				add("extended-cache-ttl-2025-04-11")
-			}
-		}
+		addCC(t.CacheControl)
 		if normBuiltinToolType(t.Type) == "code_interpreter" {
 			add("code-execution-2025-05-22")
 		}
@@ -878,12 +650,7 @@ func anthropicAutoBetas(r *Request) []string {
 	}
 	for _, m := range r.Messages {
 		for _, p := range m.Parts {
-			if len(p.CacheControl) > 0 {
-				add("prompt-caching-2024-07-31")
-				if bytes.Contains(p.CacheControl, []byte(`"1h"`)) {
-					add("extended-cache-ttl-2025-04-11")
-				}
-			}
+			addCC(p.CacheControl)
 			if p.Kind == KMedia && p.Media != nil {
 				if p.Media.MediaType == "document" || strings.Contains(strings.ToLower(p.Media.MimeType), "pdf") {
 					add("pdfs-2024-09-25")
@@ -902,6 +669,24 @@ func mustJSON(v any) json.RawMessage {
 	return b
 }
 
+func parseAnthropicUsageRaw(val []byte) Usage {
+	out := Usage{Protocol: PAnthropic, Counted: true}
+	_ = jsonForEachField(val, func(k, v []byte) bool {
+		switch string(k) {
+		case "input_tokens":
+			out.Prompt, _ = jsonParseInt(v)
+		case "output_tokens":
+			out.Completion, _ = jsonParseInt(v)
+		case "cache_read_input_tokens":
+			out.CachedRead, _ = jsonParseInt(v)
+		case "cache_creation_input_tokens":
+			out.CachedWrite, _ = jsonParseInt(v)
+		}
+		return true
+	})
+	return out
+}
+
 type anthropicStreamDecoder struct {
 	ds          []Delta
 	toolAt      map[int]ToolCall
@@ -918,70 +703,124 @@ func newAnthropicStreamDecoder() streamDecoder {
 }
 
 func (d *anthropicStreamDecoder) Feed(event string, data []byte) ([]Delta, error) {
-	var ev aStreamEvent
-	if json.Unmarshal(data, &ev) != nil {
+	var idx int
+	var evTypeRaw, msgVal, cbVal, deltaVal, usageVal, errVal []byte
+	ok := jsonForEachField(data, func(k, v []byte) bool {
+		switch string(k) {
+		case "type":
+			evTypeRaw, _ = jsonRawString(v)
+		case "index":
+			idx, _ = jsonParseInt(v)
+		case "message":
+			msgVal = v
+		case "content_block":
+			cbVal = v
+		case "delta":
+			deltaVal = v
+		case "usage":
+			if !bytes.Equal(jsonTrimWS(v), []byte("null")) {
+				usageVal = v
+			}
+		case "error":
+			if !bytes.Equal(jsonTrimWS(v), []byte("null")) {
+				errVal = v
+			}
+		}
+		return true
+	})
+	if !ok {
 		return nil, nil
 	}
 	d.ds = d.ds[:0]
-	switch ev.Type {
+	switch string(evTypeRaw) {
 	case "message_start":
-		if ev.Message != nil && ev.Message.Usage != nil {
-			u := parseAnthropicUsage(ev.Message.Usage)
+		if uv := jsonGetRaw(msgVal, "usage"); len(uv) > 0 {
+			u := parseAnthropicUsageRaw(uv)
 			d.startUsage = &u
 		}
 	case "content_block_start":
-		if ev.ContentBlock != nil {
-			switch ev.ContentBlock.Type {
+		if len(cbVal) > 0 {
+			var cbTypeRaw []byte
+			var cbID, cbName string
+			_ = jsonForEachField(cbVal, func(ck, cv []byte) bool {
+				switch string(ck) {
+				case "type":
+					cbTypeRaw, _ = jsonRawString(cv)
+				case "id":
+					cbID, _ = jsonDecodeString(cv)
+				case "name":
+					cbName, _ = jsonDecodeString(cv)
+				}
+				return true
+			})
+			switch string(cbTypeRaw) {
 			case "tool_use":
-				d.toolAt[ev.Index] = ToolCall{ID: ev.ContentBlock.ID, Name: ev.ContentBlock.Name}
-				d.toolEmitted[ev.Index] = false
+				d.toolAt[idx] = ToolCall{ID: cbID, Name: cbName}
+				d.toolEmitted[idx] = false
 			case "server_tool_use", "web_search_tool_result", "web_fetch_tool_result",
 				"code_execution_tool_result", "mcp_tool_use", "mcp_tool_result":
 				d.ds = append(d.ds, Delta{
 					Kind:       KServerBlock,
 					SignedBy:   PAnthropic,
-					ServerType: ev.ContentBlock.Type,
+					ServerType: string(cbTypeRaw),
 					ServerRaw:  append([]byte(nil), data...),
 				})
 			}
 		}
 	case "content_block_delta":
-		if ev.Delta != nil {
-			switch ev.Delta.Type {
+		if len(deltaVal) > 0 {
+			var dTypeRaw []byte
+			var dText, dThink, dSig, dPartJSON string
+			_ = jsonForEachField(deltaVal, func(dk, dv []byte) bool {
+				switch string(dk) {
+				case "type":
+					dTypeRaw, _ = jsonRawString(dv)
+				case "text":
+					dText, _ = jsonDecodeString(dv)
+				case "thinking":
+					dThink, _ = jsonDecodeString(dv)
+				case "signature":
+					dSig, _ = jsonDecodeString(dv)
+				case "partial_json":
+					dPartJSON, _ = jsonDecodeString(dv)
+				}
+				return true
+			})
+			switch string(dTypeRaw) {
 			case "text_delta":
-				d.ds = append(d.ds, Delta{Kind: KText, Text: ev.Delta.Text})
+				d.ds = append(d.ds, Delta{Kind: KText, Text: dText})
 			case "thinking_delta":
-				d.ds = append(d.ds, Delta{Kind: KThinking, Text: ev.Delta.Thinking})
+				d.ds = append(d.ds, Delta{Kind: KThinking, Text: dThink})
 			case "signature_delta":
-				d.ds = append(d.ds, Delta{Kind: KThinking, SignatureDelta: ev.Delta.Signature, SignedBy: PAnthropic})
+				d.ds = append(d.ds, Delta{Kind: KThinking, SignatureDelta: dSig, SignedBy: PAnthropic})
 			case "citations_delta":
 				d.ds = append(d.ds, Delta{Kind: KServerBlock, SignedBy: PAnthropic, ServerType: "citations", ServerRaw: append([]byte(nil), data...)})
 			case "input_json_delta":
-				tc := d.toolAt[ev.Index]
-				d.toolEmitted[ev.Index] = true
-				d.ds = append(d.ds, Delta{Kind: KToolCall, ToolIndex: ev.Index, ToolID: tc.ID, ToolName: tc.Name, ArgsDelta: ev.Delta.PartialJSON})
+				tc := d.toolAt[idx]
+				d.toolEmitted[idx] = true
+				d.ds = append(d.ds, Delta{Kind: KToolCall, ToolIndex: idx, ToolID: tc.ID, ToolName: tc.Name, ArgsDelta: dPartJSON})
 			}
 		}
 	case "content_block_stop":
-		if tc, ok := d.toolAt[ev.Index]; ok {
-			if !d.toolEmitted[ev.Index] {
-				d.ds = append(d.ds, Delta{Kind: KToolCall, ToolIndex: ev.Index, ToolID: tc.ID, ToolName: tc.Name, ArgsDelta: "{}"})
+		if tc, ok := d.toolAt[idx]; ok {
+			if !d.toolEmitted[idx] {
+				d.ds = append(d.ds, Delta{Kind: KToolCall, ToolIndex: idx, ToolID: tc.ID, ToolName: tc.Name, ArgsDelta: "{}"})
 			}
-			delete(d.toolAt, ev.Index)
-			delete(d.toolEmitted, ev.Index)
+			delete(d.toolAt, idx)
+			delete(d.toolEmitted, idx)
 		}
 	case "message_delta":
 		delta := Delta{}
-		if ev.Delta != nil && ev.Delta.StopReason != "" {
-			delta.Finish = normFinish(ev.Delta.StopReason)
+		if sr := jsonGetRawStr(deltaVal, "stop_reason"); len(sr) > 0 {
+			delta.Finish = normFinishBytes(sr)
 		}
 		var u *Usage
 		if d.startUsage != nil {
 			cp := *d.startUsage
 			u = &cp
 		}
-		if ev.Usage != nil {
-			eu := parseAnthropicUsage(ev.Usage)
+		if len(usageVal) > 0 {
+			eu := parseAnthropicUsageRaw(usageVal)
 			mergeUsage(&u, &eu)
 		}
 		if u != nil {
@@ -999,8 +838,8 @@ func (d *anthropicStreamDecoder) Feed(event string, data []byte) ([]Delta, error
 		}
 		d.ds = append(d.ds, Delta{Done: true})
 	}
-	if (event == "error" || ev.Type == "error") && ev.Error != nil {
-		d.ds = append(d.ds, Delta{Kind: KServerBlock, Text: ev.Error.Message, Finish: "error"})
+	if (event == "error" || string(evTypeRaw) == "error") && len(errVal) > 0 {
+		d.ds = append(d.ds, Delta{Kind: KServerBlock, Text: jsonGetStr(errVal, "message"), Finish: "error"})
 	}
 	return d.ds, nil
 }
@@ -1053,6 +892,44 @@ func (e *anthropicStreamEncoder) ensureStarted() error {
 	return nil
 }
 
+func (e *anthropicStreamEncoder) startBlock(kind Kind, bodyStart string, writeIDName bool, id, name string) {
+	if e.closeOpen(); true {
+		e.openWireIdx = e.nextIdx
+		e.nextIdx++
+		e.hasOpen = true
+		e.openKind = kind
+	}
+	var numBuf [32]byte
+	e.buf.WriteString("event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":")
+	e.buf.Write(strconv.AppendInt(numBuf[:0], int64(e.openWireIdx), 10))
+	e.buf.WriteString(",\"content_block\":")
+	e.buf.WriteString(bodyStart)
+	if writeIDName {
+		writeJSONString(&e.buf, id)
+		e.buf.WriteString(",\"name\":")
+		writeJSONString(&e.buf, name)
+		e.buf.WriteString(",\"input\":{}}")
+	}
+	e.buf.WriteString("}\n\n")
+}
+
+func (e *anthropicStreamEncoder) writeBlockDelta(idx int, prefix, val string) {
+	var numBuf [32]byte
+	e.buf.WriteString("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":")
+	e.buf.Write(strconv.AppendInt(numBuf[:0], int64(idx), 10))
+	e.buf.WriteString(",\"delta\":")
+	e.buf.WriteString(prefix)
+	writeJSONString(&e.buf, val)
+	e.buf.WriteString("}}\n\n")
+}
+
+func (e *anthropicStreamEncoder) writeBlockStop(idx int) {
+	var numBuf [32]byte
+	e.buf.WriteString("event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":")
+	e.buf.Write(strconv.AppendInt(numBuf[:0], int64(idx), 10))
+	e.buf.WriteString("}\n\n")
+}
+
 func (e *anthropicStreamEncoder) flushBufferedTools() {
 	if len(e.bufferedTools) == 0 {
 		return
@@ -1069,15 +946,9 @@ func (e *anthropicStreamEncoder) flushBufferedTools() {
 		writeJSONString(&e.buf, pt.name)
 		e.buf.WriteString(",\"input\":{}}}\n\n")
 		if pt.args.Len() > 0 {
-			e.buf.WriteString("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":")
-			e.buf.Write(strconv.AppendInt(numBuf[:0], int64(wireIdx), 10))
-			e.buf.WriteString(",\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":")
-			writeJSONString(&e.buf, pt.args.String())
-			e.buf.WriteString("}}\n\n")
+			e.writeBlockDelta(wireIdx, `{"type":"input_json_delta","partial_json":`, pt.args.String())
 		}
-		e.buf.WriteString("event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":")
-		e.buf.Write(strconv.AppendInt(numBuf[:0], int64(wireIdx), 10))
-		e.buf.WriteString("}\n\n")
+		e.writeBlockStop(wireIdx)
 	}
 	clear(e.bufferedTools)
 	e.bufferedTools = e.bufferedTools[:0]
@@ -1086,10 +957,7 @@ func (e *anthropicStreamEncoder) flushBufferedTools() {
 func (e *anthropicStreamEncoder) closeOpen() error {
 	if e.hasOpen {
 		e.hasOpen = false
-		var numBuf [32]byte
-		e.buf.WriteString("event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":")
-		e.buf.Write(strconv.AppendInt(numBuf[:0], int64(e.openWireIdx), 10))
-		e.buf.WriteString("}\n\n")
+		e.writeBlockStop(e.openWireIdx)
 	}
 	e.flushBufferedTools()
 	return nil
@@ -1097,12 +965,9 @@ func (e *anthropicStreamEncoder) closeOpen() error {
 
 func (e *anthropicStreamEncoder) Encode(d Delta) ([]byte, error) {
 	e.buf.Reset()
-	var numBuf [32]byte
 	switch {
 	case d.Kind == KServerBlock && (d.Finish == "error" || d.Finish == "failed"):
-		if err := e.closeOpen(); err != nil {
-			return nil, err
-		}
+		_ = e.closeOpen()
 		e.errored = true
 		e.buf.WriteString("event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":")
 		writeJSONString(&e.buf, d.Text)
@@ -1123,39 +988,18 @@ func (e *anthropicStreamEncoder) Encode(d Delta) ([]byte, error) {
 		if d.Text == "" && !allowSig {
 			return nil, nil
 		}
-		if err := e.ensureStarted(); err != nil {
-			return nil, err
-		}
+		_ = e.ensureStarted()
 		if !e.hasOpen || e.openKind != KThinking {
-			if err := e.closeOpen(); err != nil {
-				return nil, err
-			}
-			e.openWireIdx = e.nextIdx
-			e.nextIdx++
-			e.hasOpen = true
-			e.openKind = KThinking
-			e.buf.WriteString("event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":")
-			e.buf.Write(strconv.AppendInt(numBuf[:0], int64(e.openWireIdx), 10))
-			e.buf.WriteString(",\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}\n\n")
+			e.startBlock(KThinking, `{"type":"thinking","thinking":"","signature":""}`, false, "", "")
 		}
 		if d.Text != "" {
-			e.buf.WriteString("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":")
-			e.buf.Write(strconv.AppendInt(numBuf[:0], int64(e.openWireIdx), 10))
-			e.buf.WriteString(",\"delta\":{\"type\":\"thinking_delta\",\"thinking\":")
-			writeJSONString(&e.buf, d.Text)
-			e.buf.WriteString("}}\n\n")
+			e.writeBlockDelta(e.openWireIdx, `{"type":"thinking_delta","thinking":`, d.Text)
 		}
 		if allowSig {
-			e.buf.WriteString("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":")
-			e.buf.Write(strconv.AppendInt(numBuf[:0], int64(e.openWireIdx), 10))
-			e.buf.WriteString(",\"delta\":{\"type\":\"signature_delta\",\"signature\":")
-			writeJSONString(&e.buf, d.SignatureDelta)
-			e.buf.WriteString("}}\n\n")
+			e.writeBlockDelta(e.openWireIdx, `{"type":"signature_delta","signature":`, d.SignatureDelta)
 		}
 	case d.Kind == KToolCall:
-		if err := e.ensureStarted(); err != nil {
-			return nil, err
-		}
+		_ = e.ensureStarted()
 		if e.hasOpen && e.openKind == KToolCall && e.openToolIdx != d.ToolIndex {
 			var pt *anthPendingTool
 			for _, cand := range e.bufferedTools {
@@ -1181,50 +1025,18 @@ func (e *anthropicStreamEncoder) Encode(d Delta) ([]byte, error) {
 			return nil, nil
 		}
 		if !e.hasOpen || e.openKind != KToolCall {
-			if err := e.closeOpen(); err != nil {
-				return nil, err
-			}
-			e.openWireIdx = e.nextIdx
-			e.nextIdx++
-			e.hasOpen = true
-			e.openKind = KToolCall
 			e.openToolIdx = d.ToolIndex
-			e.buf.WriteString("event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":")
-			e.buf.Write(strconv.AppendInt(numBuf[:0], int64(e.openWireIdx), 10))
-			e.buf.WriteString(",\"content_block\":{\"type\":\"tool_use\",\"id\":")
-			writeJSONString(&e.buf, d.ToolID)
-			e.buf.WriteString(",\"name\":")
-			writeJSONString(&e.buf, d.ToolName)
-			e.buf.WriteString(",\"input\":{}}}\n\n")
+			e.startBlock(KToolCall, `{"type":"tool_use","id":`, true, d.ToolID, d.ToolName)
 		}
 		if d.ArgsDelta != "" {
-			e.buf.WriteString("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":")
-			e.buf.Write(strconv.AppendInt(numBuf[:0], int64(e.openWireIdx), 10))
-			e.buf.WriteString(",\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":")
-			writeJSONString(&e.buf, d.ArgsDelta)
-			e.buf.WriteString("}}\n\n")
+			e.writeBlockDelta(e.openWireIdx, `{"type":"input_json_delta","partial_json":`, d.ArgsDelta)
 		}
 	default: // KText
-		if err := e.ensureStarted(); err != nil {
-			return nil, err
-		}
+		_ = e.ensureStarted()
 		if !e.hasOpen || e.openKind != KText {
-			if err := e.closeOpen(); err != nil {
-				return nil, err
-			}
-			e.openWireIdx = e.nextIdx
-			e.nextIdx++
-			e.hasOpen = true
-			e.openKind = KText
-			e.buf.WriteString("event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":")
-			e.buf.Write(strconv.AppendInt(numBuf[:0], int64(e.openWireIdx), 10))
-			e.buf.WriteString(",\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n")
+			e.startBlock(KText, `{"type":"text","text":""}`, false, "", "")
 		}
-		e.buf.WriteString("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":")
-		e.buf.Write(strconv.AppendInt(numBuf[:0], int64(e.openWireIdx), 10))
-		e.buf.WriteString(",\"delta\":{\"type\":\"text_delta\",\"text\":")
-		writeJSONString(&e.buf, d.Text)
-		e.buf.WriteString("}}\n\n")
+		e.writeBlockDelta(e.openWireIdx, `{"type":"text_delta","text":`, d.Text)
 	}
 	return e.buf.Bytes(), nil
 }

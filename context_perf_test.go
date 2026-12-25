@@ -32,8 +32,8 @@ var modelContextTiers = []contextTier{
 
 func buildContextRequest(targetBytes int, modelFirst bool) []byte {
 	userBlock := strings.Repeat("Analyze module dependency graph and latency profile for gateway pipeline. ", 28) // ~2 KB
-	thinkBlock := strings.Repeat("Evaluating protocol schema compatibility and zero-copy streaming bounds. ", 14)   // ~1 KB
-	toolResBlock := strings.Repeat("{\"status\":\"ok\",\"latency_ms\":4,\"bytes\":32768},", 20)                  // ~1 KB
+	thinkBlock := strings.Repeat("Evaluating protocol schema compatibility and zero-copy streaming bounds. ", 14) // ~1 KB
+	toolResBlock := strings.Repeat("{\"status\":\"ok\",\"latency_ms\":4,\"bytes\":32768},", 20)                   // ~1 KB
 
 	msgs := make([]cwMsg, 0, targetBytes/4096+4)
 	msgs = append(msgs, cwMsg{Role: "system", Content: marshalJSONString("You are a precise systems performance analyzer.")})

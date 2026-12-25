@@ -21,10 +21,10 @@ Root `go.mod` remains strictly stdlib-only.
 
 | Gate | Command | Result |
 |---|---|---|
-| Root tests + race + cover | `go-build-limited test -race -cover -timeout 300s ./...` | PASS (`58.749s`), 75.0% statement coverage |
-| Mesh + perf + context + v0.3-v0.7 suites | `go-build-limited test -v -run 'TestMesh\|TestPerf\|TestContextScaleMatrix\|TestDialect\|TestMedia\|TestBuiltin\|TestEmbeddings\|TestNonChat\|TestRouter\|TestAzure\|TestTPM\|TestV04\|TestBedrock\|TestVertex\|TestRerank\|TestP0\|TestP1\|TestP2' -timeout 300s .` | PASS (`1.462s`): Request mesh 176/176, Stream/Whole/Parallel-tool meshes 16/16, all v0.3-v0.7 feature & perf suites PASS |
-| Realtime submodule (`realtime/`) | `cd realtime && go-build-limited test -race -cover -count=1 -timeout 300s ./...` | PASS (`1.022s`), 71.4% statement coverage |
-| Consumer smoke | `cd consumer && go-build-limited test -count=1 ./...` | PASS (`0.005s`) |
+| Root tests + race + cover | `go-build-limited test -race -cover -timeout 300s ./...` | PASS (`68.469s`), 78.7% statement coverage |
+| Strict race stress gate (`TestStrictBenchmarkGates`) | `go-build-limited test -v -race -run 'TestStrictBenchmarkGates' -timeout 180s .` | PASS (`1.661s`): `1,798.9 req/s`, `p50=7.428ms`, `0` errors, `heapDelta=0.46MiB`, goroutines `5->2` |
+| Realtime submodule (`realtime/`) | `cd realtime && go-build-limited test -race -cover -count=1 ./...` | PASS (`1.043s`), 72.2% statement coverage |
+| Consumer smoke | `cd consumer && go-build-limited test -count=1 ./...` | PASS (`0.007s`) |
 | Standalone CLI build | `go-build-limited build -o /tmp/quadwire-gw ./cmd/quadwire-gw` | PASS (0 external root deps) |
 | Live E2E (`quadwire-demo` -> DeepSeek) | `quadwire-demo -mode test -upstream https://api.deepseek.com/v1 -upstream-proto responses\|chat -model deepseek-flash` | `responses`: 8/8 PASS + 9/9 FactSink; `chat`: 8/8 PASS + 9/9 FactSink |
 
@@ -49,32 +49,20 @@ Root `go.mod` remains strictly stdlib-only.
 
 Running strict microbenchmarks and full-stack race stress gates under the 1 CPU / 1 GiB cgroup surfaced and verified concrete bottlenecks across the `v0.4.0`-`v0.7.0` hot paths, which were eliminated with zero external dependencies:
 
-### Before / After Optimization Comparison (`linux/arm64`, `-benchtime 500ms`)
+### Before / After Optimization Summary (`linux/arm64`, `-benchtime 500ms`)
 
-| Benchmark | Before Optimization | After Optimization | Gain |
+| Benchmark | Original Baseline | Current Measurement | Gain |
 |---|---|---|---|
-| `RateLimitStore_RPM_TPM_Session_Parallel` | `487,242,049 ns/op`, `213,334,638 B/op`, `5 allocs/op` | `380.3 ns/op`, `93 B/op`, `1 allocs/op` | Lazy circular ring growth in `rpmWindow` + `sync.RWMutex` fast path in `MemoryRateLimitStore` + 1ms coalescing in `tpmWindow` (~1.28M x latency / 2.29M x memory reduction on high-RPM virtual keys) |
-| `RouterSelect/Serial` (16 weighted cands) | `5,647 ns/op`, `2,768 B/op`, `27 allocs/op` | `462.5 ns/op`, `128 B/op`, `1 allocs/op` | **12.2x faster**, **95.4% less memory** (`cachedHost` + pre-lowercased patterns + stack `[32]bool` dedup) |
-| `RouterSelect/Parallel` | `5,713 ns/op`, `2,768 B/op`, `27 allocs/op` | `471.1 ns/op`, `128 B/op`, `1 allocs/op` | **12.1x faster**, **95.4% less memory** |
-| `BedrockEventStream_1000Tokens` | `1,310,095 ns/op` (`116.35 MB/s`), `699,017 B/op`, `13,047 allocs/op` | `577,799 ns/op` (`263.82 MB/s`), `97,606 B/op`, `3,020 allocs/op` | **2.27x faster**, **86.0% less memory**, **-76.9% allocs** via scratch buffer reuse & header-map elimination (`readEventStreamFrameInto`) |
-| `PIIRedact_FalsePositiveTrigger_32K` | `292,951 ns/op` (`104.93 MB/s`), `90,112 B/op`, `1 allocs/op` | `169,853 ns/op` (`180.97 MB/s`), `0 B/op`, `0 allocs/op` | **1.72x faster**, **0 B/op** (`strings.Split` removed; lazy `strings.Builder`) |
-| `PIIRedact_HeavyPII_4K` | `22,845 ns/op` (`170.98 MB/s`), `10,240 B/op`, `2 allocs/op` | `10,521 ns/op` (`371.24 MB/s`), `4,096 B/op`, `1 allocs/op` | **2.17x faster**, **60.0% less memory** |
-| `PromptInjection_MixedCase_32K` | full `strings.ToLower` copy | `76,330 ns/op` (`436.00 MB/s`), `0 B/op`, `0 allocs/op` | Zero-alloc ASCII fold search (`containsFoldASCII`) |
-| `Gateway_FullControlPlane/FullStack_CacheHit` | `9,089 ns/op`, `5,864 B/op`, `40 allocs/op` | `5,670 ns/op`, `5,817 B/op`, `40 allocs/op` | **1.60x faster** (~176k theoretical single-core req/s) |
-| `Gateway_FullControlPlane/FullStack_CacheMiss_Translate` | `54,124 ns/op`, `16,916 B/op`, `171 allocs/op` | `41,665 ns/op`, `17,020 B/op`, `169 allocs/op` | **1.30x faster** |
-| `RewriteJSONModel/2M` | `164,693 ns/op` (`12,733.73 MB/s`), `2,105,400 B/op`, `4 allocs/op` | `124,485 ns/op` (`16,846.66 MB/s`), `2,105,368 B/op`, `3 allocs/op` | **1.32x faster** (`~16.85 GB/s`, 1.00x payload allocs) |
-| `realtime/ResamplePCM16_20ms/24kTo16k_Raw` | `1,622 ns/op` (`12,327 streams/core`), `640 B/op`, `1 allocs/op` | `1,144 ns/op` (`17,484 streams/core`), `640 B/op`, `1 allocs/op` | **+41.8% stream capacity** (Q16 fixed-point loop) |
-| `realtime/ResamplePCM16_20ms/16kTo24k_Raw` | `2,949 ns/op` (`6,782 streams/core`), `1,024 B/op`, `1 allocs/op` | `1,696 ns/op` (`11,794 streams/core`), `1,024 B/op`, `1 allocs/op` | **+73.9% stream capacity** |
-| `realtime/WSTranslator/OpenAIToGemini_AudioChunk` | `10,543 ns/op`, `7,057 B/op`, `28 allocs/op` | `7,052 ns/op`, `7,057 B/op`, `28 allocs/op` | **1.50x faster** |
+| `RateLimitStore_RPM_TPM_Session_Parallel` | `487,242,049 ns/op`, `213,334,638 B/op`, `5 allocs/op` | `363.9 ns/op`, `90 B/op`, `1 allocs/op` | Lazy circular ring growth in `rpmWindow` + `sync.RWMutex` fast path + 1ms coalescing in `tpmWindow` |
+| `RouterSelect/Parallel` (16 weighted cands) | `5,713 ns/op`, `2,768 B/op`, `27 allocs/op` | `462.5 ns/op`, `128 B/op`, `1 allocs/op` | **12.35x faster**, **95.4% less memory** (`cachedHost` + pre-lowercased patterns + stack `[32]bool` dedup) |
+| `BedrockEventStream_1000Tokens` | `1,310,095 ns/op` (`116.35 MB/s`), `699,017 B/op`, `13,047 allocs/op` | `257,449 ns/op` (`592.10 MB/s`), `25,376 B/op`, `2,016 allocs/op` | **5.09x faster**, **96.4% less memory**, **-84.5% allocs** (`readEventStreamFrameInto` + zero-reflection `bedrockStreamDecoder`) |
+| `TranslateStream_1000Tokens/anthropic->chat` | `1,133,083 ns/op`, `170,636 B/op`, `2,044 allocs/op` | `377,317 ns/op`, `9,555 B/op`, `1,015 allocs/op` | **3.00x faster**, **-94.4% memory** (zero-reflection `anthropicStreamDecoder` + `jsonscan.go`) |
+| `Context_LongOutput/64000_tok/chat->anthropic` | `46.21 ms/op`, `1,034,555 B/op`, `64,029 allocs/op` | `19.38 ms/op`, `344,766 B/op`, `64,019 allocs/op` | **2.38x faster**, **-66.7% memory** (~3.30M tok/s) |
+| `Context_LongOutput/64000_tok/chat->responses` | `52.18 ms/op`, `6,566,569 B/op` | `23.85 ms/op`, `5,835,207 B/op` | **2.19x faster** |
+| `Context_LongOutput/64000_tok/sniff` | `6.98 ms/op`, `251 B/op`, `5 allocs/op` | `5.42 ms/op`, `80 B/op`, `1 allocs/op` | **1.29x faster**, `1 alloc` total |
+| `Gateway_FullControlPlane/FullStack_CacheHit` | `9,089 ns/op`, `5,864 B/op`, `40 allocs/op` | `5,254 ns/op`, `5,935 B/op`, `42 allocs/op` | **1.73x faster** (~190k req/s single-core) |
+| `RewriteJSONModel/2M` | `164,693 ns/op` (`12,733.73 MB/s`), `2,105,400 B/op`, `4 allocs/op` | `126,534 ns/op` (`16,573.82 MB/s`), `2,105,368 B/op`, `3 allocs/op` | **1.30x faster** (`~16.57 GB/s`, 1.00x payload copy) |
+| `realtime/ResamplePCM16_20ms/24kTo16k_Raw` | `1,622 ns/op` (`12,327 streams/core`), `640 B/op`, `1 allocs/op` | `1,102 ns/op` (`18,156 streams/core`), `640 B/op`, `1 allocs/op` | **+47.3% stream capacity** (Q16 fixed-point loop) |
 
-### Additional Strict Microbenchmarks (Post-Optimization)
-
-- **Pricing lookup (`DefaultPricingTable`)**: `Exact` `29.64 ns/op` (`0 B/op`), `Prefix` `392.7 ns/op` (`0 B/op`), `LongContext` `383.8 ns/op` (`0 B/op`).
-- **AWS SigV4 signing (`BenchmarkStrict_BedrockSigV4`, 4 KB body)**: `7,080 ns/op` (`578.49 MB/s`), `5,896 B/op`, `65 allocs/op`.
-- **Cache & KeyStore concurrency**: `MemoryCache/Hit100_Parallel` `189.7 ns/op` (`224 B/op`, `2 allocs/op`); `MemoryCache/EvictChurn_Parallel` `170.3 ns/op`; `KeyStore_LookupAndSpend_Parallel` `149.2 ns/op` (`128 B/op`, `2 allocs/op`).
-- **Gateway Prometheus scrape (`PrometheusScrape`)**: `17,825 ns/op` (`21,680 B/op`, `135 allocs/op`).
-- **Rerank & Media Jobs**: `Rerank_DashScopeToBedrock` `16,543 ns/op` (`53 allocs/op`); `MediaJob_OpenAIToVertex` `2,816 ns/op` (`26 allocs/op`).
-- **Full-Stack Race Gate (`TestStrictBenchmarkGates`, `-race`, 16 workers x 50 reqs = 800 mixed cached/dynamic/stream requests + 10% primary 503 failover + concurrent `Reload()` + `/metrics` scrapes)**:
-  - Before optimization: `805.6 req/s` (`993ms`), `p50=12.247ms`, `p95=59.701ms`, `p99=88.521ms`, `max=134.634ms`, `heapDelta=23.36MiB`.
-  - After optimization: **`1,948.2 req/s` (`411ms`)**, `p50=6.888ms`, `p95=14.998ms`, `p99=20.109ms`, `max=31.487ms`, `0` errors, `cacheHits=400`, `primaryCalls=400`, `secondaryFailovers=40`, `reloads=16`, `scrapes=16`, `spend=$0.156000`, `heapDelta=0.59MiB`, goroutines `5->2`.
-- **Post-optimization race runs**: root `-race` PASS (`22.147s`), `realtime` `-race` PASS (`1.015s`), `consumer` PASS (`0.003s`).
+- **Production Go Code Footprint** (`*.go`, `cmd/quadwire-gw/*.go`, `realtime/*.go`, excluding `*_test.go` and `consumer/`): reduced from `16,158` to **`14,344` lines** (**`-11.2%`** net; or `16,158 -> 13,848`, **`-14.3%`** excluding the new `496`-line `jsonscan.go`) via zero-reflection JSON builder `jb`, shared media/reasoning/frame helpers, table-driven `dialect.go`, and removal of dead wire structs.
+- **Post-optimization race runs**: root `-race` PASS (`68.469s`, `78.7%` coverage), `TestStrictBenchmarkGates` PASS (`1.661s`), `realtime` `-race` PASS (`1.043s`, `72.2%` coverage), `consumer` PASS (`0.007s`). See [BENCHMARK.md](BENCHMARK.md) for the full dataset.

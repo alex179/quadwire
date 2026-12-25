@@ -385,7 +385,16 @@ func TestAnthropicProtocolFixes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var parsed aReq
+	var parsed struct {
+		MaxTokens int `json:"max_tokens"`
+		Thinking  *struct {
+			Type         string `json:"type"`
+			BudgetTokens int    `json:"budget_tokens"`
+		} `json:"thinking"`
+		Messages []struct {
+			Role string `json:"role"`
+		} `json:"messages"`
+	}
 	if err := json.Unmarshal(b, &parsed); err != nil {
 		t.Fatal(err)
 	}
@@ -478,7 +487,18 @@ func TestGeminiProtocolFixes(t *testing.T) {
 	if strings.Contains(string(b), "anth_sig") {
 		t.Fatalf("anthropic signature leaked to gemini: %s", b)
 	}
-	var parsed gReq
+	var parsed struct {
+		Contents []struct {
+			Parts []struct {
+				FunctionResponse *gFR `json:"functionResponse"`
+			} `json:"parts"`
+		} `json:"contents"`
+		GenerationConfig *struct {
+			ThinkingConfig *struct {
+				IncludeThoughts bool `json:"includeThoughts"`
+			} `json:"thinkingConfig"`
+		} `json:"generationConfig"`
+	}
 	if err := json.Unmarshal(b, &parsed); err != nil {
 		t.Fatal(err)
 	}

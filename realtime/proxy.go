@@ -36,13 +36,13 @@ type Options struct {
 // credential injection, usage sniffing, and OpenAI Realtime <-> Gemini Live
 // frame translation.
 type Proxy struct {
-	opts      Options
-	base      string
-	upProto   string
-	provider  string
-	mu        sync.Mutex
-	active    map[string]int
-	idSeq     atomic.Uint64
+	opts     Options
+	base     string
+	upProto  string
+	provider string
+	mu       sync.Mutex
+	active   map[string]int
+	idSeq    atomic.Uint64
 }
 
 // NewProxy constructs a WebSocket Realtime proxy handler.

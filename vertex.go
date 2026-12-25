@@ -37,14 +37,14 @@ type vertexServiceAccount struct {
 }
 
 type vertexTokenProvider struct {
-	mu      sync.Mutex
-	sa      vertexServiceAccount
-	rsaKey  *rsa.PrivateKey
-	token   string
-	expiry  time.Time
-	tokURL  string
-	static  string
-	client  *http.Client
+	mu     sync.Mutex
+	sa     vertexServiceAccount
+	rsaKey *rsa.PrivateKey
+	token  string
+	expiry time.Time
+	tokURL string
+	static string
+	client *http.Client
 }
 
 func newVertexTokenProvider(auth *VertexAuth) (*vertexTokenProvider, error) {

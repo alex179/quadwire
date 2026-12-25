@@ -57,6 +57,22 @@ func isCountTokensPath(p string) bool {
 	return strings.HasSuffix(p, "/messages/count_tokens") || strings.HasSuffix(p, ":countTokens")
 }
 
+type rerankTextWrap struct {
+	Text string `json:"text"`
+}
+
+func extractRerankText(raw json.RawMessage) (string, bool) {
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		return s, true
+	}
+	var obj rerankTextWrap
+	if json.Unmarshal(raw, &obj) == nil {
+		return obj.Text, true
+	}
+	return "", false
+}
+
 // ParseRerank decodes a rerank request from standard Cohere/Jina, DashScope,
 // or Bedrock rerank JSON.
 func ParseRerank(proto string, body []byte) (*RerankRequest, error) {
@@ -78,29 +94,24 @@ func ParseRerank(proto string, body []byte) (*RerankRequest, error) {
 		}
 		req := &RerankRequest{Model: d.Model, Query: d.Input.Query, Documents: d.Input.Documents}
 		if d.Parameters != nil {
-			req.TopN = d.Parameters.TopN
-			req.ReturnDocuments = d.Parameters.ReturnDocuments
+			req.TopN, req.ReturnDocuments = d.Parameters.TopN, d.Parameters.ReturnDocuments
 		}
 		return req, nil
 	case protoRerankBedrock:
 		var b struct {
 			Queries []struct {
-				TextQuery struct {
-					Text string `json:"text"`
-				} `json:"textQuery"`
+				TextQuery rerankTextWrap `json:"textQuery"`
 			} `json:"queries"`
 			Sources []struct {
-				InlineDocumentSource struct {
-					TextDocument struct {
-						Text string `json:"text"`
-					} `json:"textDocument"`
+				Inline struct {
+					TextDoc rerankTextWrap `json:"textDocument"`
 				} `json:"inlineDocumentSource"`
 			} `json:"sources"`
-			RerankingConfiguration *struct {
-				BedrockRerankingConfiguration *struct {
-					NumberOfResults *int `json:"numberOfResults"`
-					ModelConfiguration *struct {
-						ModelArn string `json:"modelArn"`
+			Cfg *struct {
+				Bedrock *struct {
+					Num   *int `json:"numberOfResults"`
+					Model *struct {
+						ARN string `json:"modelArn"`
 					} `json:"modelConfiguration"`
 				} `json:"bedrockRerankingConfiguration"`
 			} `json:"rerankingConfiguration"`
@@ -113,17 +124,16 @@ func ParseRerank(proto string, body []byte) (*RerankRequest, error) {
 			req.Query = b.Queries[0].TextQuery.Text
 		}
 		for _, s := range b.Sources {
-			req.Documents = append(req.Documents, s.InlineDocumentSource.TextDocument.Text)
+			req.Documents = append(req.Documents, s.Inline.TextDoc.Text)
 		}
-		if b.RerankingConfiguration != nil && b.RerankingConfiguration.BedrockRerankingConfiguration != nil {
-			cfg := b.RerankingConfiguration.BedrockRerankingConfiguration
-			req.TopN = cfg.NumberOfResults
-			if cfg.ModelConfiguration != nil {
-				req.Model = cfg.ModelConfiguration.ModelArn
+		if b.Cfg != nil && b.Cfg.Bedrock != nil {
+			req.TopN = b.Cfg.Bedrock.Num
+			if b.Cfg.Bedrock.Model != nil {
+				req.Model = b.Cfg.Bedrock.Model.ARN
 			}
 		}
 		return req, nil
-	default: // protoRerankStd
+	default:
 		var s struct {
 			Model           string            `json:"model"`
 			Query           string            `json:"query"`
@@ -134,24 +144,10 @@ func ParseRerank(proto string, body []byte) (*RerankRequest, error) {
 		if err := json.Unmarshal(body, &s); err != nil {
 			return nil, err
 		}
-		req := &RerankRequest{
-			Model:           s.Model,
-			Query:           s.Query,
-			TopN:            s.TopN,
-			ReturnDocuments: s.ReturnDocuments,
-			Documents:       make([]string, 0, len(s.Documents)),
-		}
+		req := &RerankRequest{Model: s.Model, Query: s.Query, TopN: s.TopN, ReturnDocuments: s.ReturnDocuments, Documents: make([]string, 0, len(s.Documents))}
 		for _, raw := range s.Documents {
-			var str string
-			if json.Unmarshal(raw, &str) == nil {
-				req.Documents = append(req.Documents, str)
-			} else {
-				var obj struct {
-					Text string `json:"text"`
-				}
-				if json.Unmarshal(raw, &obj) == nil {
-					req.Documents = append(req.Documents, obj.Text)
-				}
+			if txt, ok := extractRerankText(raw); ok {
+				req.Documents = append(req.Documents, txt)
 			}
 		}
 		return req, nil
@@ -162,57 +158,24 @@ func ParseRerank(proto string, body []byte) (*RerankRequest, error) {
 func BuildRerank(proto string, r *RerankRequest) ([]byte, error) {
 	switch proto {
 	case protoRerankDashScope:
-		type dIn struct {
-			Query     string   `json:"query"`
-			Documents []string `json:"documents"`
+		out := map[string]any{"model": r.Model, "input": map[string]any{"query": r.Query, "documents": r.Documents}}
+		params := map[string]any{}
+		if r.TopN != nil {
+			params["top_n"] = r.TopN
 		}
-		type dParam struct {
-			TopN            *int  `json:"top_n,omitempty"`
-			ReturnDocuments *bool `json:"return_documents,omitempty"`
+		if r.ReturnDocuments != nil {
+			params["return_documents"] = r.ReturnDocuments
 		}
-		out := struct {
-			Model      string  `json:"model"`
-			Input      dIn     `json:"input"`
-			Parameters *dParam `json:"parameters,omitempty"`
-		}{
-			Model: r.Model,
-			Input: dIn{Query: r.Query, Documents: r.Documents},
-		}
-		if r.TopN != nil || r.ReturnDocuments != nil {
-			out.Parameters = &dParam{TopN: r.TopN, ReturnDocuments: r.ReturnDocuments}
+		if len(params) > 0 {
+			out["parameters"] = params
 		}
 		return json.Marshal(out)
 	case protoRerankBedrock:
-		type bQuery struct {
-			Type      string `json:"type"`
-			TextQuery struct {
-				Text string `json:"text"`
-			} `json:"textQuery"`
-		}
-		type bSource struct {
-			Type                 string `json:"type"`
-			InlineDocumentSource struct {
-				Type         string `json:"type"`
-				TextDocument struct {
-					Text string `json:"text"`
-				} `json:"textDocument"`
-			} `json:"inlineDocumentSource"`
-		}
-		srcs := make([]bSource, 0, len(r.Documents))
+		srcs := make([]map[string]any, 0, len(r.Documents))
 		for _, doc := range r.Documents {
-			var bs bSource
-			bs.Type = "INLINE"
-			bs.InlineDocumentSource.Type = "TEXT"
-			bs.InlineDocumentSource.TextDocument.Text = doc
-			srcs = append(srcs, bs)
+			srcs = append(srcs, map[string]any{"type": "INLINE", "inlineDocumentSource": map[string]any{"type": "TEXT", "textDocument": rerankTextWrap{doc}}})
 		}
-		var bq bQuery
-		bq.Type = "TEXT"
-		bq.TextQuery.Text = r.Query
-		out := map[string]any{
-			"queries": []bQuery{bq},
-			"sources": srcs,
-		}
+		out := map[string]any{"queries": []map[string]any{{"type": "TEXT", "textQuery": rerankTextWrap{r.Query}}}, "sources": srcs}
 		if r.Model != "" || r.TopN != nil {
 			brCfg := map[string]any{}
 			if r.TopN != nil {
@@ -221,26 +184,18 @@ func BuildRerank(proto string, r *RerankRequest) ([]byte, error) {
 			if r.Model != "" {
 				brCfg["modelConfiguration"] = map[string]any{"modelArn": r.Model}
 			}
-			out["rerankingConfiguration"] = map[string]any{
-				"type":                          "BEDROCK_RERANKING_MODEL",
-				"bedrockRerankingConfiguration": brCfg,
-			}
+			out["rerankingConfiguration"] = map[string]any{"type": "BEDROCK_RERANKING_MODEL", "bedrockRerankingConfiguration": brCfg}
 		}
 		return json.Marshal(out)
 	default:
-		return json.Marshal(struct {
-			Model           string   `json:"model"`
-			Query           string   `json:"query"`
-			Documents       []string `json:"documents"`
-			TopN            *int     `json:"top_n,omitempty"`
-			ReturnDocuments *bool    `json:"return_documents,omitempty"`
-		}{
-			Model:           r.Model,
-			Query:           r.Query,
-			Documents:       r.Documents,
-			TopN:            r.TopN,
-			ReturnDocuments: r.ReturnDocuments,
-		})
+		out := map[string]any{"model": r.Model, "query": r.Query, "documents": r.Documents}
+		if r.TopN != nil {
+			out["top_n"] = r.TopN
+		}
+		if r.ReturnDocuments != nil {
+			out["return_documents"] = r.ReturnDocuments
+		}
+		return json.Marshal(out)
 	}
 }
 
@@ -252,11 +207,9 @@ func DecodeRerankResp(proto string, body []byte) (*RerankResp, error) {
 			RequestID string `json:"request_id"`
 			Output    struct {
 				Results []struct {
-					Index          int     `json:"index"`
-					RelevanceScore float64 `json:"relevance_score"`
-					Document       *struct {
-						Text string `json:"text"`
-					} `json:"document"`
+					Index          int             `json:"index"`
+					RelevanceScore float64         `json:"relevance_score"`
+					Document       *rerankTextWrap `json:"document"`
 				} `json:"results"`
 			} `json:"output"`
 			Usage *struct {
@@ -284,9 +237,7 @@ func DecodeRerankResp(proto string, body []byte) (*RerankResp, error) {
 				Index          int     `json:"index"`
 				RelevanceScore float64 `json:"relevanceScore"`
 				Document       *struct {
-					TextDocument *struct {
-						Text string `json:"text"`
-					} `json:"textDocument"`
+					TextDocument *rerankTextWrap `json:"textDocument"`
 				} `json:"document"`
 			} `json:"results"`
 		}
@@ -326,21 +277,8 @@ func DecodeRerankResp(proto string, body []byte) (*RerankResp, error) {
 		}
 		resp := &RerankResp{ID: s.ID, Model: s.Model}
 		for _, r := range s.Results {
-			res := RerankResult{Index: r.Index, RelevanceScore: r.RelevanceScore}
-			if len(r.Document) > 0 {
-				var docStr string
-				if json.Unmarshal(r.Document, &docStr) == nil {
-					res.Document = docStr
-				} else {
-					var obj struct {
-						Text string `json:"text"`
-					}
-					if json.Unmarshal(r.Document, &obj) == nil {
-						res.Document = obj.Text
-					}
-				}
-			}
-			resp.Results = append(resp.Results, res)
+			doc, _ := extractRerankText(r.Document)
+			resp.Results = append(resp.Results, RerankResult{Index: r.Index, RelevanceScore: r.RelevanceScore, Document: doc})
 		}
 		if s.Usage != nil {
 			pt := s.Usage.PromptTokens
@@ -357,77 +295,43 @@ func DecodeRerankResp(proto string, body []byte) (*RerankResp, error) {
 
 // EncodeRerankResp formats a RerankResp into standard, DashScope, or Bedrock JSON.
 func EncodeRerankResp(proto string, resp *RerankResp) ([]byte, error) {
-	switch proto {
-	case protoRerankDashScope:
-		type dItem struct {
-			Index          int     `json:"index"`
-			RelevanceScore float64 `json:"relevance_score"`
-			Document       *struct {
-				Text string `json:"text"`
-			} `json:"document,omitempty"`
-		}
-		items := make([]dItem, 0, len(resp.Results))
+	if proto == protoRerankBedrock {
+		items := make([]map[string]any, 0, len(resp.Results))
 		for _, r := range resp.Results {
-			it := dItem{Index: r.Index, RelevanceScore: r.RelevanceScore}
-			if r.Document != "" {
-				it.Document = &struct {
-					Text string `json:"text"`
-				}{Text: r.Document}
-			}
-			items = append(items, it)
+			items = append(items, map[string]any{"index": r.Index, "relevanceScore": r.RelevanceScore})
 		}
-		out := map[string]any{
-			"output": map[string]any{"results": items},
+		return json.Marshal(map[string]any{"results": items})
+	}
+	items := make([]map[string]any, 0, len(resp.Results))
+	for _, r := range resp.Results {
+		it := map[string]any{"index": r.Index, "relevance_score": r.RelevanceScore}
+		if r.Document != "" {
+			it["document"] = map[string]string{"text": r.Document}
 		}
+		items = append(items, it)
+	}
+	if proto == protoRerankDashScope {
+		out := map[string]any{"output": map[string]any{"results": items}}
 		if resp.Usage.Counted {
 			out["usage"] = map[string]any{"total_tokens": resp.Usage.Prompt}
 		}
 		return json.Marshal(out)
-	case protoRerankBedrock:
-		type bItem struct {
-			Index          int     `json:"index"`
-			RelevanceScore float64 `json:"relevanceScore"`
-		}
-		items := make([]bItem, 0, len(resp.Results))
-		for _, r := range resp.Results {
-			items = append(items, bItem{Index: r.Index, RelevanceScore: r.RelevanceScore})
-		}
-		return json.Marshal(map[string]any{"results": items})
-	default:
-		type sItem struct {
-			Index          int     `json:"index"`
-			RelevanceScore float64 `json:"relevance_score"`
-			Document       *struct {
-				Text string `json:"text"`
-			} `json:"document,omitempty"`
-		}
-		items := make([]sItem, 0, len(resp.Results))
-		for _, r := range resp.Results {
-			it := sItem{Index: r.Index, RelevanceScore: r.RelevanceScore}
-			if r.Document != "" {
-				it.Document = &struct {
-					Text string `json:"text"`
-				}{Text: r.Document}
-			}
-			items = append(items, it)
-		}
-		out := map[string]any{"results": items}
-		if resp.Model != "" {
-			out["model"] = resp.Model
-		}
-		if resp.Usage.Counted {
-			out["usage"] = map[string]any{"prompt_tokens": resp.Usage.Prompt, "total_tokens": resp.Usage.Prompt}
-		}
-		return json.Marshal(out)
 	}
+	out := map[string]any{"results": items}
+	if resp.Model != "" {
+		out["model"] = resp.Model
+	}
+	if resp.Usage.Counted {
+		out["usage"] = map[string]any{"prompt_tokens": resp.Usage.Prompt, "total_tokens": resp.Usage.Prompt}
+	}
+	return json.Marshal(out)
 }
 
 func rerankProtoOfCandidate(c *Candidate) string {
 	if c == nil {
 		return protoRerankStd
 	}
-	d := ResolveDialect(c.Dialect, c.BaseURL, "")
-	switch d {
+	switch ResolveDialect(c.Dialect, c.BaseURL, "") {
 	case DialectQwen:
 		if strings.Contains(c.BaseURL, "compatible-mode") {
 			return protoRerankStd

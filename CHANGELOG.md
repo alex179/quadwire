@@ -1,7 +1,22 @@
 # Changelog
 
-## Unreleased (Performance Hardening on v0.7.0)
+## Unreleased (Zero-Reflection Streaming & Codebase Compaction on v0.7.0)
 
+- **Zero-Reflection JSON Stream Scanning & Stack-Value Builder (`jsonscan.go`)**:
+  added zero-reflection JSON field/array scanners (`jsonForEachField`,
+  `jsonForEachElem`, `jsonGetRaw`, `jsonGetStr`, `jsonScanString`), `jb` stack
+  JSON builder, and shared `parseMediaRef` / `appendOpenAIMediaPart` helpers.
+  Rewrote all five stream decoders (`chatStreamDecoder`, `anthropicStreamDecoder`,
+  `responsesStreamDecoder`, `geminiStreamDecoder`, `bedrockStreamDecoder`) and
+  `usageSniffer` to avoid per-frame reflection unmarshaling (`BedrockEventStream`
+  5.09x faster / -96.4% B/op; `anthropic->chat` 3.00x faster / -94.4% B/op;
+  `64K tok chat->anthropic` 2.38x faster).
+- **Wire Codec & Control-Plane Compaction**: removed dead request builder
+  structs and duplicate helpers, table-drove `dialect.go`, unified
+  `streamFrameReader`, `roundTripUpstream`, and `finalizeAttemptUsage`, and
+  trimmed non-test production Go code from `16,158` to `14,344` lines (`-11.2%`
+  net; `-14.3%` on original files excluding `jsonscan.go`) while keeping root
+  `go.mod` strictly zero-dependency.
 - **Rate Limiter Memory & Contention (`lanes.go`, `store.go`)**: switched
   `rpmWindow` from eager `make([]time.Time, limit)` allocation to lazy circular
   growth (`cap <= 256`, doubling on demand up to `limit`), added 1ms coalescing

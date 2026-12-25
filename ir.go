@@ -98,22 +98,22 @@ type ToolResult struct {
 // result, image, or an opaque sealed block. Signature/SignedBy record who
 // signed a thinking Part; Sealed/SealedBy record an opaque replay block.
 type Part struct {
-	Kind         Kind
-	Text         string
-	Thought      bool
-	Signature    string
-	SignedBy     string // which API signed a thinking Part
-	Sealed       bool   // redacted_thinking / server tool: opaque, replayed as-is
-	SealedBy     string
+	Kind             Kind
+	Text             string
+	Thought          bool
+	Signature        string
+	SignedBy         string // which API signed a thinking Part
+	Sealed           bool   // redacted_thinking / server tool: opaque, replayed as-is
+	SealedBy         string
 	EncryptedContent string          // Responses API encrypted reasoning content
-	ServerType   string          // builtin server tool/citation kind (e.g. "web_search", "server_tool_use")
-	ServerRaw    json.RawMessage // raw server block JSON for lossless same-vendor replay
-	Call         ToolCall
-	Result       ToolResult
-	Image        *ImagePart
-	Media        *MediaPart
-	Images       []string
-	CacheControl json.RawMessage
+	ServerType       string          // builtin server tool/citation kind (e.g. "web_search", "server_tool_use")
+	ServerRaw        json.RawMessage // raw server block JSON for lossless same-vendor replay
+	Call             ToolCall
+	Result           ToolResult
+	Image            *ImagePart
+	Media            *MediaPart
+	Images           []string
+	CacheControl     json.RawMessage
 }
 
 // Message is one turn: a role and its parts.
@@ -124,7 +124,7 @@ type Message struct {
 
 // Tool is a callable declaration or vendor built-in tool.
 type Tool struct {
-	Type         string          // "" or "function" for custom functions; "web_search", "code_interpreter", etc.
+	Type         string // "" or "function" for custom functions; "web_search", "code_interpreter", etc.
 	Name         string
 	Description  string
 	Schema       json.RawMessage
@@ -146,24 +146,24 @@ type Request struct {
 	Reasoning          string // reasoning_effort / thinking level
 	ThinkingEnabled    *bool  // explicit on/off toggle (e.g. DeepSeek/Qwen/Doubao thinking)
 	ThinkingBudget     int
-	System            []Part
-	Messages          []Message
-	Tools             []Tool
-	ToolChoice        any
-	Stop              json.RawMessage
-	ResponseFormat    json.RawMessage
-	OutputFormat      json.RawMessage
-	Metadata          json.RawMessage
-	ResponseSchema    json.RawMessage
-	ServiceTier       string
-	CacheKey          string
-	Speed             string
-	Truncation        string
-	TextVerbosity     string
-	ReasoningSummary  string
-	ThinkingLevel     string
-	ResponseMimeType  string
-	IncludeThoughts   bool
+	System             []Part
+	Messages           []Message
+	Tools              []Tool
+	ToolChoice         any
+	Stop               json.RawMessage
+	ResponseFormat     json.RawMessage
+	OutputFormat       json.RawMessage
+	Metadata           json.RawMessage
+	ResponseSchema     json.RawMessage
+	ServiceTier        string
+	CacheKey           string
+	Speed              string
+	Truncation         string
+	TextVerbosity      string
+	ReasoningSummary   string
+	ThinkingLevel      string
+	ResponseMimeType   string
+	IncludeThoughts    bool
 	Temperature        *float64
 	TopP               *float64
 	TopK               *int

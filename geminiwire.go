@@ -3,7 +3,6 @@ package quadwire
 import (
 	"bytes"
 	"encoding/json"
-	"strconv"
 	"strings"
 )
 
@@ -102,16 +101,6 @@ type gGenCfg struct {
 	ResponseModalities []string        `json:"responseModalities,omitempty"`
 	SpeechConfig       json.RawMessage `json:"speechConfig,omitempty"`
 	ThinkingConfig     *gThinkingCfg   `json:"thinkingConfig,omitempty"`
-}
-
-type gReq struct {
-	Contents          []gContent      `json:"contents"`
-	SystemInstruction *gContent       `json:"systemInstruction,omitempty"`
-	Tools             []gTool         `json:"tools,omitempty"`
-	ToolConfig        *gToolConfig    `json:"toolConfig,omitempty"`
-	GenerationConfig  *gGenCfg        `json:"generationConfig,omitempty"`
-	SafetySettings    json.RawMessage `json:"safetySettings,omitempty"`
-	CachedContent     string          `json:"cachedContent,omitempty"`
 }
 
 type gUsage struct {
@@ -362,99 +351,55 @@ func buildGemini(r *Request) ([]byte, error) {
 		return "tool"
 	}
 
-	buf := make([]byte, 0, estimateBuildBytes(r))
-	buf = append(buf, '{')
-	first := true
-
-	buf = appendJSONFieldKey(buf, "contents", &first)
-	buf = append(buf, '[')
-	cFirst := true
-	hasSys := false
-	for _, p := range r.System {
-		if p.Kind == KText && p.Text != "" {
-			hasSys = true
-			break
-		}
-	}
+	j := newJB(estimateBuildBytes(r))
+	j.b = append(j.b, '{')
+	j.openArr("contents")
+	hasSys := chatJoinText(r.System) != ""
 	for _, m := range r.Messages {
 		if m.Role == "system" || m.Role == "developer" {
-			if !hasSys {
-				for _, p := range m.Parts {
-					if p.Kind == KText && p.Text != "" {
-						hasSys = true
-						break
-					}
-				}
+			if !hasSys && chatJoinText(m.Parts) != "" {
+				hasSys = true
 			}
 			continue
 		}
 		if !geminiMsgHasParts(m.Parts) {
 			continue
 		}
-		if !cFirst {
-			buf = append(buf, ',')
-		} else {
-			cFirst = false
-		}
+		j.elemObj()
 		role := "user"
 		if m.Role == "assistant" {
 			role = "model"
 		}
-		buf = append(buf, `{"role":`...)
-		buf = appendJSONString(buf, role)
-		buf = append(buf, `,"parts":[`...)
-		pFirst := true
+		j.kvAlways("role", role)
+		j.openArr("parts")
 		for _, p := range m.Parts {
 			switch p.Kind {
 			case KText:
-				if !pFirst {
-					buf = append(buf, ',')
-				} else {
-					pFirst = false
-				}
-				if p.Text != "" {
-					buf = append(buf, `{"text":`...)
-					buf = appendJSONString(buf, p.Text)
-					buf = append(buf, '}')
-				} else {
-					buf = append(buf, "{}"...)
-				}
+				j.elemObj()
+				j.kv("text", p.Text)
+				j.b = append(j.b, '}')
 			case KImage:
 				if p.Image == nil || (p.Image.Data == "" && p.Image.URL == "") {
 					continue
 				}
-				if !pFirst {
-					buf = append(buf, ',')
-				} else {
-					pFirst = false
-				}
+				j.elemObj()
 				if p.Image.Data != "" {
 					mime := p.Image.MimeType
 					if mime == "" {
 						mime = "image/png"
 					}
-					buf = append(buf, `{"inlineData":{"mimeType":`...)
-					buf = appendJSONString(buf, mime)
-					buf = append(buf, `,"data":`...)
-					buf = appendJSONString(buf, p.Image.Data)
-					buf = append(buf, "}}"...)
+					j.openObj("inlineData")
+					j.kvAlways("mimeType", mime)
+					j.kvAlways("data", p.Image.Data)
 				} else {
-					buf = append(buf, `{"fileData":{`...)
-					fFirst := true
-					if p.Image.MimeType != "" {
-						buf = appendJSONStringField(buf, "mimeType", p.Image.MimeType, &fFirst)
-					}
-					buf = appendJSONStringField(buf, "fileUri", p.Image.URL, &fFirst)
-					buf = append(buf, "}}"...)
+					j.openObj("fileData")
+					j.kv("mimeType", p.Image.MimeType)
+					j.kvAlways("fileUri", p.Image.URL)
 				}
+				j.b = append(j.b, "}}"...)
 			case KMedia:
 				if p.Media == nil || (p.Media.Data == "" && p.Media.URL == "" && p.Media.FileID == "") {
 					continue
-				}
-				if !pFirst {
-					buf = append(buf, ',')
-				} else {
-					pFirst = false
 				}
 				mime := p.Media.MimeType
 				if mime == "" {
@@ -467,234 +412,160 @@ func buildGemini(r *Request) ([]byte, error) {
 						mime = "application/pdf"
 					}
 				}
+				j.elemObj()
 				if p.Media.Data != "" {
-					buf = append(buf, `{"inlineData":{"mimeType":`...)
-					buf = appendJSONString(buf, mime)
-					buf = append(buf, `,"data":`...)
-					buf = appendJSONString(buf, p.Media.Data)
-					buf = append(buf, '}')
-					if p.Media.FPS != nil && *p.Media.FPS > 0 {
-						buf = append(buf, `,"videoMetadata":{"fps":`...)
-						buf = strconv.AppendInt(buf, int64(*p.Media.FPS), 10)
-						buf = append(buf, '}')
-					}
-					buf = append(buf, '}')
+					j.openObj("inlineData")
+					j.kvAlways("mimeType", mime)
+					j.kvAlways("data", p.Media.Data)
 				} else {
 					uri := p.Media.URL
 					if uri == "" {
 						uri = p.Media.FileID
 					}
-					buf = append(buf, `{"fileData":{"mimeType":`...)
-					buf = appendJSONString(buf, mime)
-					buf = append(buf, `,"fileUri":`...)
-					buf = appendJSONString(buf, uri)
-					buf = append(buf, '}')
-					if p.Media.FPS != nil && *p.Media.FPS > 0 {
-						buf = append(buf, `,"videoMetadata":{"fps":`...)
-						buf = strconv.AppendInt(buf, int64(*p.Media.FPS), 10)
-						buf = append(buf, '}')
-					}
-					buf = append(buf, '}')
+					j.openObj("fileData")
+					j.kvAlways("mimeType", mime)
+					j.kvAlways("fileUri", uri)
 				}
+				j.b = append(j.b, '}')
+				if p.Media.FPS != nil && *p.Media.FPS > 0 {
+					j.openObj("videoMetadata")
+					j.kvInt("fps", *p.Media.FPS)
+					j.b = append(j.b, '}')
+				}
+				j.b = append(j.b, '}')
 			case KThinking:
-				if !pFirst {
-					buf = append(buf, ',')
-				} else {
-					pFirst = false
-				}
-				sig := ""
+				j.elemObj()
+				j.kvBool("thought", true)
+				j.kv("text", p.Text)
 				if p.SignedBy == "" || p.SignedBy == PGemini {
-					sig = p.Signature
+					j.kv("thoughtSignature", p.Signature)
 				}
-				buf = append(buf, `{"thought":true`...)
-				if p.Text != "" {
-					buf = append(buf, `,"text":`...)
-					buf = appendJSONString(buf, p.Text)
-				}
-				if sig != "" {
-					buf = append(buf, `,"thoughtSignature":`...)
-					buf = appendJSONString(buf, sig)
-				}
-				buf = append(buf, '}')
+				j.b = append(j.b, '}')
 			case KToolCall:
-				if !pFirst {
-					buf = append(buf, ',')
-				} else {
-					pFirst = false
-				}
-				buf = append(buf, `{"functionCall":{`...)
-				fcFirst := true
-				if p.Call.ID != "" {
-					buf = appendJSONStringField(buf, "id", p.Call.ID, &fcFirst)
-				}
-				buf = appendJSONStringField(buf, "name", p.Call.Name, &fcFirst)
-				buf = appendJSONFieldKey(buf, "args", &fcFirst)
-				buf = appendJSONValidObject(buf, p.Call.Arguments)
-				buf = append(buf, "}}"...)
+				j.elemObj()
+				j.openObj("functionCall")
+				j.kv("id", p.Call.ID)
+				j.kvAlways("name", p.Call.Name)
+				j.kvValidObj("args", p.Call.Arguments)
+				j.b = append(j.b, "}}"...)
 			case KToolResult:
-				if !pFirst {
-					buf = append(buf, ',')
-				} else {
-					pFirst = false
-				}
+				j.elemObj()
 				name := p.Result.Name
 				if name == "" {
 					name = resolveCallName(p.Result.ID)
 				}
-				buf = append(buf, `{"functionResponse":{`...)
-				frFirst := true
-				if p.Result.ID != "" {
-					buf = appendJSONStringField(buf, "id", p.Result.ID, &frFirst)
+				j.openObj("functionResponse")
+				j.kv("id", p.Result.ID)
+				j.kvAlways("name", name)
+				j.key("response")
+				if t := strings.TrimSpace(p.Result.Content); len(t) >= 2 && t[0] == '{' && t[len(t)-1] == '}' && json.Valid([]byte(t)) {
+					j.b = append(j.b, t...)
+				} else {
+					j.b = append(j.b, '{')
+					j.kvAlways("result", p.Result.Content)
+					j.b = append(j.b, '}')
 				}
-				buf = appendJSONStringField(buf, "name", name, &frFirst)
-				buf = appendJSONFieldKey(buf, "response", &frFirst)
-				buf = appendJSONValidObjectOrWrap(buf, p.Result.Content)
-				buf = append(buf, "}}"...)
+				j.b = append(j.b, "}}"...)
 			case KServerBlock:
 				if (p.SealedBy == "" || p.SealedBy == PGemini) && len(bytes.TrimSpace(p.ServerRaw)) > 0 {
 					raw := bytes.TrimSpace(p.ServerRaw)
-					switch p.ServerType {
-					case "executable_code":
-						if !pFirst {
-							buf = append(buf, ',')
-						} else {
-							pFirst = false
-						}
-						buf = append(buf, `{"executableCode":`...)
-						buf = append(buf, raw...)
-						buf = append(buf, '}')
-					case "code_execution_result":
-						if !pFirst {
-							buf = append(buf, ',')
-						} else {
-							pFirst = false
-						}
-						buf = append(buf, `{"codeExecutionResult":`...)
-						buf = append(buf, raw...)
-						buf = append(buf, '}')
+					if p.ServerType == "executable_code" {
+						j.elemObj()
+						j.key("executableCode")
+						j.b = append(j.b, raw...)
+						j.b = append(j.b, '}')
+					} else if p.ServerType == "code_execution_result" {
+						j.elemObj()
+						j.key("codeExecutionResult")
+						j.b = append(j.b, raw...)
+						j.b = append(j.b, '}')
 					}
 				}
 			}
 		}
-		buf = append(buf, "]}"...)
+		j.b = append(j.b, "]}"...)
 	}
-	buf = append(buf, ']')
+	j.b = append(j.b, ']')
 
 	if hasSys {
-		buf = appendJSONFieldKey(buf, "systemInstruction", &first)
-		buf = append(buf, `{"role":"user","parts":[`...)
-		sFirst := true
+		j.openObj("systemInstruction")
+		j.kvAlways("role", "user")
+		j.openArr("parts")
 		for _, p := range r.System {
 			if p.Kind == KText && p.Text != "" {
-				if !sFirst {
-					buf = append(buf, ',')
-				} else {
-					sFirst = false
-				}
-				buf = append(buf, `{"text":`...)
-				buf = appendJSONString(buf, p.Text)
-				buf = append(buf, '}')
+				j.elemObj()
+				j.kvAlways("text", p.Text)
+				j.b = append(j.b, '}')
 			}
 		}
 		for _, m := range r.Messages {
 			if m.Role == "system" || m.Role == "developer" {
 				for _, p := range m.Parts {
 					if p.Kind == KText && p.Text != "" {
-						if !sFirst {
-							buf = append(buf, ',')
-						} else {
-							sFirst = false
-						}
-						buf = append(buf, `{"text":`...)
-						buf = appendJSONString(buf, p.Text)
-						buf = append(buf, '}')
+						j.elemObj()
+						j.kvAlways("text", p.Text)
+						j.b = append(j.b, '}')
 					}
 				}
 			}
 		}
-		buf = append(buf, "]}"...)
+		j.b = append(j.b, "]}"...)
 	}
 
 	if len(r.Tools) > 0 {
-		toolsStart := len(buf)
-		buf = appendJSONFieldKey(buf, "tools", &first)
-		buf = append(buf, '[')
+		toolsStart := len(j.b)
+		j.openArr("tools")
 		emittedGroups := 0
 		funcCount := 0
 		for _, t := range r.Tools {
 			if t.Type == "" || t.Type == "function" {
 				if funcCount == 0 {
-					if emittedGroups > 0 {
-						buf = append(buf, ',')
-					}
+					j.elemObj()
 					emittedGroups++
-					buf = append(buf, `{"functionDeclarations":[`...)
-				} else {
-					buf = append(buf, ',')
+					j.openArr("functionDeclarations")
 				}
 				funcCount++
-				buf = append(buf, `{"name":`...)
-				buf = appendJSONString(buf, t.Name)
-				if t.Description != "" {
-					buf = append(buf, `,"description":`...)
-					buf = appendJSONString(buf, t.Description)
-				}
-				if sc := bytes.TrimSpace(t.Schema); len(sc) > 0 && json.Valid(sc) {
-					buf = append(buf, `,"parameters":`...)
-					buf = append(buf, sc...)
-				}
-				buf = append(buf, '}')
+				j.elemObj()
+				j.kvAlways("name", t.Name)
+				j.kv("description", t.Description)
+				j.kvRaw("parameters", t.Schema)
+				j.b = append(j.b, '}')
 			}
 		}
 		if funcCount > 0 {
-			buf = append(buf, "]}"...)
+			j.b = append(j.b, "]}"...)
 		}
 		for _, t := range r.Tools {
 			if t.Type == "" || t.Type == "function" {
 				continue
 			}
-			if t.Vendor == PGemini && len(t.Raw) > 0 && json.Valid(bytes.TrimSpace(t.Raw)) {
-				if emittedGroups > 0 {
-					buf = append(buf, ',')
-				}
+			if raw := bytes.TrimSpace(t.Raw); t.Vendor == PGemini && len(raw) > 0 && json.Valid(raw) {
+				j.elem()
 				emittedGroups++
-				buf = append(buf, bytes.TrimSpace(t.Raw)...)
+				j.b = append(j.b, raw...)
 				continue
 			}
+			var tag string
 			switch normBuiltinToolType(t.Type) {
 			case "web_search":
-				if emittedGroups > 0 {
-					buf = append(buf, ',')
-				}
-				emittedGroups++
-				buf = append(buf, `{"googleSearch":{}}`...)
+				tag = `{"googleSearch":{}}`
 			case "code_interpreter":
-				if emittedGroups > 0 {
-					buf = append(buf, ',')
-				}
-				emittedGroups++
-				buf = append(buf, `{"codeExecution":{}}`...)
+				tag = `{"codeExecution":{}}`
 			case "url_context":
-				if emittedGroups > 0 {
-					buf = append(buf, ',')
-				}
-				emittedGroups++
-				buf = append(buf, `{"urlContext":{}}`...)
+				tag = `{"urlContext":{}}`
 			case "google_maps":
-				if emittedGroups > 0 {
-					buf = append(buf, ',')
-				}
+				tag = `{"googleMaps":{}}`
+			}
+			if tag != "" {
+				j.elem()
 				emittedGroups++
-				buf = append(buf, `{"googleMaps":{}}`...)
+				j.b = append(j.b, tag...)
 			}
 		}
 		if emittedGroups == 0 {
-			buf = buf[:toolsStart]
-			if len(buf) == 1 {
-				first = true
-			}
+			j.b = j.b[:toolsStart]
 		} else {
-			buf = append(buf, ']')
+			j.b = append(j.b, ']')
 		}
 	}
 
@@ -707,14 +578,10 @@ func buildGemini(r *Request) ([]byte, error) {
 			tc = &gToolConfig{}
 		}
 		if tc != nil {
-			if len(bytes.TrimSpace(r.RetrievalConfig)) > 0 && json.Valid(bytes.TrimSpace(r.RetrievalConfig)) {
-				tc.RetrievalConfig = bytes.TrimSpace(r.RetrievalConfig)
+			if rc := bytes.TrimSpace(r.RetrievalConfig); len(rc) > 0 && json.Valid(rc) {
+				tc.RetrievalConfig = rc
 			}
-			var err error
-			buf, err = appendJSONMarshalField(buf, "toolConfig", tc, &first)
-			if err != nil {
-				return nil, err
-			}
+			j.kvMarshal("toolConfig", tc)
 		}
 	}
 
@@ -732,78 +599,50 @@ func buildGemini(r *Request) ([]byte, error) {
 		hasThinkingCfg || r.MaxTokens > 0
 
 	if hasGenCfg {
-		buf = appendJSONFieldKey(buf, "generationConfig", &first)
-		buf = append(buf, '{')
-		gFirst := true
+		j.openObj("generationConfig")
 		if r.MaxTokens > 0 {
-			buf = appendJSONIntValField(buf, "maxOutputTokens", r.MaxTokens, &gFirst)
+			j.kvInt("maxOutputTokens", r.MaxTokens)
 		}
-		var err error
-		buf, err = appendJSONFloatField(buf, "temperature", r.Temperature, &gFirst)
-		if err != nil {
-			return nil, err
-		}
-		buf, err = appendJSONFloatField(buf, "topP", r.TopP, &gFirst)
-		if err != nil {
-			return nil, err
-		}
-		buf = appendJSONIntField(buf, "topK", r.TopK, &gFirst)
-		buf = appendJSONIntField(buf, "seed", r.Seed, &gFirst)
-		buf, err = appendJSONFloatField(buf, "presencePenalty", r.PresencePenalty, &gFirst)
-		if err != nil {
-			return nil, err
-		}
-		buf, err = appendJSONFloatField(buf, "frequencyPenalty", r.FrequencyPenalty, &gFirst)
-		if err != nil {
-			return nil, err
-		}
-		buf = appendJSONRawField(buf, "stopSequences", stopArr, &gFirst)
-		if respMime != "" {
-			buf = appendJSONStringField(buf, "responseMimeType", respMime, &gFirst)
-		}
-		buf = appendJSONRawField(buf, "responseSchema", respSchema, &gFirst)
-		if r.ServiceTier != "" {
-			buf = appendJSONStringField(buf, "serviceTier", r.ServiceTier, &gFirst)
-		}
-		if r.MediaResolution != "" {
-			buf = appendJSONStringField(buf, "mediaResolution", r.MediaResolution, &gFirst)
-		}
+		j.kvFloatPtr("temperature", r.Temperature)
+		j.kvFloatPtr("topP", r.TopP)
+		j.kvIntPtr("topK", r.TopK)
+		j.kvIntPtr("seed", r.Seed)
+		j.kvFloatPtr("presencePenalty", r.PresencePenalty)
+		j.kvFloatPtr("frequencyPenalty", r.FrequencyPenalty)
+		j.kvRaw("stopSequences", stopArr)
+		j.kv("responseMimeType", respMime)
+		j.kvRaw("responseSchema", respSchema)
+		j.kv("serviceTier", r.ServiceTier)
+		j.kv("mediaResolution", r.MediaResolution)
 		if len(r.Modalities) > 0 {
-			buf = appendJSONFieldKey(buf, "responseModalities", &gFirst)
-			buf = append(buf, '[')
+			j.openArr("responseModalities")
 			for i, m := range r.Modalities {
 				if i > 0 {
-					buf = append(buf, ',')
+					j.b = append(j.b, ',')
 				}
-				buf = appendJSONString(buf, strings.ToUpper(strings.TrimSpace(m)))
+				j.b = appendJSONString(j.b, strings.ToUpper(strings.TrimSpace(m)))
 			}
-			buf = append(buf, ']')
+			j.b = append(j.b, ']')
 		}
-		buf = appendJSONRawField(buf, "speechConfig", r.SpeechConfig, &gFirst)
+		j.kvRaw("speechConfig", r.SpeechConfig)
 		if hasThinkingCfg {
-			buf = appendJSONFieldKey(buf, "thinkingConfig", &gFirst)
-			buf = append(buf, '{')
-			tcFirst := true
+			j.openObj("thinkingConfig")
 			if r.ThinkingBudget > 0 {
-				buf = appendJSONIntValField(buf, "thinkingBudget", r.ThinkingBudget, &tcFirst)
+				j.kvInt("thinkingBudget", r.ThinkingBudget)
 			}
-			if level != "" {
-				buf = appendJSONStringField(buf, "thinkingLevel", level, &tcFirst)
-			}
+			j.kv("thinkingLevel", level)
 			if r.IncludeThoughts {
-				buf = appendJSONBoolValField(buf, "includeThoughts", true, &tcFirst)
+				j.kvBool("includeThoughts", true)
 			}
-			buf = append(buf, '}')
+			j.b = append(j.b, '}')
 		}
-		buf = append(buf, '}')
+		j.b = append(j.b, '}')
 	}
 
-	buf = appendJSONRawField(buf, "safetySettings", r.SafetySettings, &first)
-	if r.CachedContent != "" {
-		buf = appendJSONStringField(buf, "cachedContent", r.CachedContent, &first)
-	}
-	buf = append(buf, '}')
-	return buf, nil
+	j.kvRaw("safetySettings", r.SafetySettings)
+	j.kv("cachedContent", r.CachedContent)
+	j.b = append(j.b, '}')
+	return j.result()
 }
 
 type geminiStreamDecoder struct {
@@ -814,66 +653,124 @@ type geminiStreamDecoder struct {
 func newGeminiStreamDecoder() streamDecoder { return &geminiStreamDecoder{} }
 
 func (d *geminiStreamDecoder) Feed(_ string, data []byte) ([]Delta, error) {
-	var c gResp
-	if json.Unmarshal(data, &c) != nil {
+	var candsVal, usageVal []byte
+	ok := jsonForEachField(data, func(k, v []byte) bool {
+		switch string(k) {
+		case "candidates":
+			candsVal = v
+		case "usageMetadata":
+			if !bytes.Equal(jsonTrimWS(v), []byte("null")) {
+				usageVal = v
+			}
+		}
+		return true
+	})
+	if !ok {
 		return nil, nil
 	}
 	d.ds = d.ds[:0]
-	for _, cand := range c.Candidates {
-		for _, p := range cand.Content.Parts {
-			switch {
-			case p.FunctionCall != nil:
-				args := "{}"
-				if len(p.FunctionCall.Args) > 0 {
-					args = string(p.FunctionCall.Args)
+	if len(candsVal) > 0 {
+		_ = jsonForEachElem(candsVal, func(candVal []byte) bool {
+			var partsVal, groundingVal, finishRaw []byte
+			_ = jsonForEachField(candVal, func(ck, cv []byte) bool {
+				switch string(ck) {
+				case "content":
+					partsVal = jsonGetRaw(cv, "parts")
+				case "finishReason":
+					finishRaw, _ = jsonRawString(cv)
+				case "groundingMetadata":
+					groundingVal = jsonNullTrim(cv)
 				}
-				d.ds = append(d.ds, Delta{
-					Kind:      KToolCall,
-					ToolIndex: d.nextToolIdx,
-					ToolID:    p.FunctionCall.ID,
-					ToolName:  p.FunctionCall.Name,
-					ArgsDelta: args,
-				})
-				d.nextToolIdx++
-			case p.Thought != nil && *p.Thought:
-				d.ds = append(d.ds, Delta{
-					Kind:           KThinking,
-					Text:           p.Text,
-					SignatureDelta: p.ThoughtSignature,
-					SignedBy:       PGemini,
-				})
-			case p.Text != "":
-				d.ds = append(d.ds, Delta{Kind: KText, Text: p.Text})
-			}
-			if len(p.ExecutableCode) > 0 {
-				d.ds = append(d.ds, Delta{Kind: KServerBlock, SignedBy: PGemini, ServerType: "executable_code", ServerRaw: p.ExecutableCode})
-			}
-			if len(p.CodeExecutionResult) > 0 {
-				d.ds = append(d.ds, Delta{Kind: KServerBlock, SignedBy: PGemini, ServerType: "code_execution_result", ServerRaw: p.CodeExecutionResult})
-			}
-		}
-		if cand.FinishReason != "" {
-			d.ds = append(d.ds, Delta{Finish: normFinish(cand.FinishReason)})
-		}
-		if len(cand.GroundingMetadata) > 0 {
-			d.ds = append(d.ds, Delta{
-				Kind:       KServerBlock,
-				SignedBy:   PGemini,
-				ServerType: "grounding",
-				ServerRaw:  cand.GroundingMetadata,
+				return true
 			})
-		}
+			if len(partsVal) > 0 {
+				_ = jsonForEachElem(partsVal, func(pVal []byte) bool {
+					var txt, sig string
+					var isThought, hasFC bool
+					var fcID, fcName string
+					var fcArgs, execCode, execRes []byte
+					_ = jsonForEachField(pVal, func(pk, pv []byte) bool {
+						switch string(pk) {
+						case "text":
+							txt, _ = jsonDecodeString(pv)
+						case "thought":
+							isThought, _ = jsonParseBool(pv)
+						case "thoughtSignature":
+							sig, _ = jsonDecodeString(pv)
+						case "functionCall":
+							if !bytes.Equal(jsonTrimWS(pv), []byte("null")) {
+								hasFC = true
+								_ = jsonForEachField(pv, func(fk, fv []byte) bool {
+									switch string(fk) {
+									case "id":
+										fcID, _ = jsonDecodeString(fv)
+									case "name":
+										fcName, _ = jsonDecodeString(fv)
+									case "args":
+										if t := jsonTrimWS(fv); len(t) > 0 && !bytes.Equal(t, []byte("null")) {
+											fcArgs = t
+										}
+									}
+									return true
+								})
+							}
+						case "executableCode":
+							execCode = jsonNullTrim(pv)
+						case "codeExecutionResult":
+							execRes = jsonNullTrim(pv)
+						}
+						return true
+					})
+					switch {
+					case hasFC:
+						args := "{}"
+						if len(fcArgs) > 0 {
+							args = string(fcArgs)
+						}
+						d.ds = append(d.ds, Delta{
+							Kind:      KToolCall,
+							ToolIndex: d.nextToolIdx,
+							ToolID:    fcID,
+							ToolName:  fcName,
+							ArgsDelta: args,
+						})
+						d.nextToolIdx++
+					case isThought:
+						d.ds = append(d.ds, Delta{
+							Kind:           KThinking,
+							Text:           txt,
+							SignatureDelta: sig,
+							SignedBy:       PGemini,
+						})
+					case txt != "":
+						d.ds = append(d.ds, Delta{Kind: KText, Text: txt})
+					}
+					if len(execCode) > 0 {
+						d.ds = append(d.ds, Delta{Kind: KServerBlock, SignedBy: PGemini, ServerType: "executable_code", ServerRaw: append([]byte(nil), execCode...)})
+					}
+					if len(execRes) > 0 {
+						d.ds = append(d.ds, Delta{Kind: KServerBlock, SignedBy: PGemini, ServerType: "code_execution_result", ServerRaw: append([]byte(nil), execRes...)})
+					}
+					return true
+				})
+			}
+			if len(finishRaw) > 0 {
+				d.ds = append(d.ds, Delta{Finish: normFinishBytes(finishRaw)})
+			}
+			if len(groundingVal) > 0 {
+				d.ds = append(d.ds, Delta{
+					Kind:       KServerBlock,
+					SignedBy:   PGemini,
+					ServerType: "grounding",
+					ServerRaw:  append([]byte(nil), groundingVal...),
+				})
+			}
+			return true
+		})
 	}
-	if c.UsageMetadata != nil {
-		u := c.UsageMetadata
-		d.ds = append(d.ds, Delta{Usage: &Usage{
-			Prompt:     u.PromptTokenCount,
-			Completion: u.CandidatesTokenCount,
-			Reasoning:  u.ThoughtsTokenCount,
-			CachedRead: u.CachedContentTokenCount,
-			Protocol:   PGemini,
-			Counted:    true,
-		}})
+	if len(usageVal) > 0 {
+		u := parseGeminiUsageRaw(usageVal)
+		d.ds = append(d.ds, Delta{Usage: &u})
 	}
 	return d.ds, nil
 }

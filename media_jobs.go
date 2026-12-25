@@ -29,8 +29,7 @@ type MediaJobStatus struct {
 
 // ParseMediaJob decodes a vendor media generation request into MediaJobRequest.
 func ParseMediaJob(dialect string, body []byte) (*MediaJobRequest, error) {
-	d := strings.ToLower(strings.TrimSpace(dialect))
-	switch d {
+	switch strings.ToLower(strings.TrimSpace(dialect)) {
 	case DialectQwen:
 		var q struct {
 			Model string `json:"model"`
@@ -38,7 +37,7 @@ func ParseMediaJob(dialect string, body []byte) (*MediaJobRequest, error) {
 				Prompt string `json:"prompt"`
 				ImgURL string `json:"img_url"`
 			} `json:"input"`
-			Parameters *struct {
+			Params *struct {
 				Size     string `json:"size"`
 				Duration int    `json:"duration"`
 			} `json:"parameters"`
@@ -46,19 +45,12 @@ func ParseMediaJob(dialect string, body []byte) (*MediaJobRequest, error) {
 		if err := json.Unmarshal(body, &q); err != nil {
 			return nil, err
 		}
-		kind := "image"
-		if strings.Contains(strings.ToLower(q.Model), "t2v") || strings.Contains(strings.ToLower(q.Model), "i2v") || (q.Parameters != nil && q.Parameters.Duration > 0) {
-			kind = "video"
+		req := &MediaJobRequest{Kind: "image", Model: q.Model, Prompt: q.Input.Prompt, ImageURL: q.Input.ImgURL}
+		if q.Params != nil {
+			req.Resolution, req.DurationSec = q.Params.Size, q.Params.Duration
 		}
-		req := &MediaJobRequest{
-			Kind:     kind,
-			Model:    q.Model,
-			Prompt:   q.Input.Prompt,
-			ImageURL: q.Input.ImgURL,
-		}
-		if q.Parameters != nil {
-			req.Resolution = q.Parameters.Size
-			req.DurationSec = q.Parameters.Duration
+		if lm := strings.ToLower(q.Model); strings.Contains(lm, "t2v") || strings.Contains(lm, "i2v") || req.DurationSec > 0 {
+			req.Kind = "video"
 		}
 		return req, nil
 	case DialectGemini, DialectVertex:
@@ -66,10 +58,10 @@ func ParseMediaJob(dialect string, body []byte) (*MediaJobRequest, error) {
 			Instances []struct {
 				Prompt string `json:"prompt"`
 			} `json:"instances"`
-			Parameters *struct {
-				AspectRatio     string `json:"aspectRatio"`
-				DurationSeconds int    `json:"durationSeconds"`
-				Resolution      string `json:"resolution"`
+			Params *struct {
+				Ratio    string `json:"aspectRatio"`
+				Duration int    `json:"durationSeconds"`
+				Res      string `json:"resolution"`
 			} `json:"parameters"`
 		}
 		if err := json.Unmarshal(body, &g); err != nil {
@@ -79,37 +71,29 @@ func ParseMediaJob(dialect string, body []byte) (*MediaJobRequest, error) {
 		if len(g.Instances) > 0 {
 			req.Prompt = g.Instances[0].Prompt
 		}
-		if g.Parameters != nil {
-			req.AspectRatio = g.Parameters.AspectRatio
-			req.DurationSec = g.Parameters.DurationSeconds
-			req.Resolution = g.Parameters.Resolution
+		if g.Params != nil {
+			req.AspectRatio, req.DurationSec, req.Resolution = g.Params.Ratio, g.Params.Duration, g.Params.Res
 		}
 		return req, nil
 	case DialectDoubao:
 		var v struct {
-			Model   string `json:"model"`
-			Prompt  string `json:"prompt"`
-			Size    string `json:"size"`
-			Ratio   string `json:"ratio"`
-			Content []struct {
+			Model    string `json:"model"`
+			Prompt   string `json:"prompt"`
+			Size     string `json:"size"`
+			Ratio    string `json:"ratio"`
+			Duration int    `json:"duration"`
+			Content  []struct {
 				Type     string `json:"type"`
 				Text     string `json:"text"`
 				ImageURL *struct {
 					URL string `json:"url"`
 				} `json:"image_url"`
 			} `json:"content"`
-			Duration int `json:"duration"`
 		}
 		if err := json.Unmarshal(body, &v); err != nil {
 			return nil, err
 		}
-		req := &MediaJobRequest{
-			Model:       v.Model,
-			Prompt:      v.Prompt,
-			Resolution:  v.Size,
-			AspectRatio: v.Ratio,
-			DurationSec: v.Duration,
-		}
+		req := &MediaJobRequest{Kind: "image", Model: v.Model, Prompt: v.Prompt, Resolution: v.Size, AspectRatio: v.Ratio, DurationSec: v.Duration}
 		if len(v.Content) > 0 || v.Duration > 0 || strings.Contains(strings.ToLower(v.Model), "seedance") {
 			req.Kind = "video"
 			for _, c := range v.Content {
@@ -120,11 +104,9 @@ func ParseMediaJob(dialect string, body []byte) (*MediaJobRequest, error) {
 					req.ImageURL = c.ImageURL.URL
 				}
 			}
-		} else {
-			req.Kind = "image"
 		}
 		return req, nil
-	default: // DialectOpenAI
+	default:
 		var o struct {
 			Model   string `json:"model"`
 			Prompt  string `json:"prompt"`
@@ -139,14 +121,19 @@ func ParseMediaJob(dialect string, body []byte) (*MediaJobRequest, error) {
 		if o.Seconds > 0 || strings.Contains(strings.ToLower(o.Model), "sora") {
 			kind = "video"
 		}
-		return &MediaJobRequest{
-			Kind:        kind,
-			Model:       o.Model,
-			Prompt:      o.Prompt,
-			Resolution:  o.Size,
-			DurationSec: o.Seconds,
-			AspectRatio: o.Ratio,
-		}, nil
+		return &MediaJobRequest{Kind: kind, Model: o.Model, Prompt: o.Prompt, Resolution: o.Size, DurationSec: o.Seconds, AspectRatio: o.Ratio}, nil
+	}
+}
+
+func setNonEmpty(m map[string]any, k, v string) {
+	if v != "" {
+		m[k] = v
+	}
+}
+
+func setPosInt(m map[string]any, k string, v int) {
+	if v > 0 {
+		m[k] = v
 	}
 }
 
@@ -155,16 +142,10 @@ func BuildMediaJob(dialect string, r *MediaJobRequest) ([]byte, error) {
 	switch strings.ToLower(strings.TrimSpace(dialect)) {
 	case DialectQwen:
 		in := map[string]any{"prompt": r.Prompt}
-		if r.ImageURL != "" {
-			in["img_url"] = r.ImageURL
-		}
+		setNonEmpty(in, "img_url", r.ImageURL)
 		params := map[string]any{}
-		if r.Resolution != "" {
-			params["size"] = r.Resolution
-		}
-		if r.DurationSec > 0 {
-			params["duration"] = r.DurationSec
-		}
+		setNonEmpty(params, "size", r.Resolution)
+		setPosInt(params, "duration", r.DurationSec)
 		out := map[string]any{"model": r.Model, "input": in}
 		if len(params) > 0 {
 			out["parameters"] = params
@@ -172,18 +153,10 @@ func BuildMediaJob(dialect string, r *MediaJobRequest) ([]byte, error) {
 		return json.Marshal(out)
 	case DialectGemini, DialectVertex:
 		params := map[string]any{}
-		if r.AspectRatio != "" {
-			params["aspectRatio"] = r.AspectRatio
-		}
-		if r.DurationSec > 0 {
-			params["durationSeconds"] = r.DurationSec
-		}
-		if r.Resolution != "" {
-			params["resolution"] = r.Resolution
-		}
-		out := map[string]any{
-			"instances": []map[string]any{{"prompt": r.Prompt}},
-		}
+		setNonEmpty(params, "aspectRatio", r.AspectRatio)
+		setPosInt(params, "durationSeconds", r.DurationSec)
+		setNonEmpty(params, "resolution", r.Resolution)
+		out := map[string]any{"instances": []map[string]any{{"prompt": r.Prompt}}}
 		if len(params) > 0 {
 			out["parameters"] = params
 		}
@@ -195,30 +168,18 @@ func BuildMediaJob(dialect string, r *MediaJobRequest) ([]byte, error) {
 				content = append(content, map[string]any{"type": "image_url", "image_url": map[string]any{"url": r.ImageURL}})
 			}
 			out := map[string]any{"model": r.Model, "content": content}
-			if r.AspectRatio != "" {
-				out["ratio"] = r.AspectRatio
-			}
-			if r.DurationSec > 0 {
-				out["duration"] = r.DurationSec
-			}
+			setNonEmpty(out, "ratio", r.AspectRatio)
+			setPosInt(out, "duration", r.DurationSec)
 			return json.Marshal(out)
 		}
 		out := map[string]any{"model": r.Model, "prompt": r.Prompt}
-		if r.Resolution != "" {
-			out["size"] = r.Resolution
-		}
+		setNonEmpty(out, "size", r.Resolution)
 		return json.Marshal(out)
 	default:
 		out := map[string]any{"model": r.Model, "prompt": r.Prompt}
-		if r.Resolution != "" {
-			out["size"] = r.Resolution
-		}
-		if r.DurationSec > 0 {
-			out["seconds"] = r.DurationSec
-		}
-		if r.AspectRatio != "" {
-			out["aspect_ratio"] = r.AspectRatio
-		}
+		setNonEmpty(out, "size", r.Resolution)
+		setPosInt(out, "seconds", r.DurationSec)
+		setNonEmpty(out, "aspect_ratio", r.AspectRatio)
 		return json.Marshal(out)
 	}
 }
@@ -243,29 +204,25 @@ func normMediaJobStatus(raw string) string {
 func DecodeMediaJobStatus(dialect string, body []byte) (*MediaJobStatus, error) {
 	switch strings.ToLower(strings.TrimSpace(dialect)) {
 	case DialectQwen:
-		var q struct {
+		var qRaw struct {
 			Output struct {
 				TaskID     string `json:"task_id"`
 				TaskStatus string `json:"task_status"`
 				VideoURL   string `json:"video_url"`
+				Message    string `json:"message"`
 				Results    []struct {
 					URL string `json:"url"`
 				} `json:"results"`
-				Message string `json:"message"`
 			} `json:"output"`
 		}
-		if err := json.Unmarshal(body, &q); err != nil {
+		if err := json.Unmarshal(body, &qRaw); err != nil {
 			return nil, err
 		}
-		st := &MediaJobStatus{
-			ID:     q.Output.TaskID,
-			Status: normMediaJobStatus(q.Output.TaskStatus),
-			Error:  q.Output.Message,
+		st := &MediaJobStatus{ID: qRaw.Output.TaskID, Status: normMediaJobStatus(qRaw.Output.TaskStatus), Error: qRaw.Output.Message}
+		if qRaw.Output.VideoURL != "" {
+			st.OutputURLs = append(st.OutputURLs, qRaw.Output.VideoURL)
 		}
-		if q.Output.VideoURL != "" {
-			st.OutputURLs = append(st.OutputURLs, q.Output.VideoURL)
-		}
-		for _, r := range q.Output.Results {
+		for _, r := range qRaw.Output.Results {
 			if r.URL != "" {
 				st.OutputURLs = append(st.OutputURLs, r.URL)
 			}
@@ -273,9 +230,9 @@ func DecodeMediaJobStatus(dialect string, body []byte) (*MediaJobStatus, error) 
 		return st, nil
 	case DialectGemini, DialectVertex:
 		var g struct {
-			Name     string `json:"name"`
-			Done     bool   `json:"done"`
-			Error    *struct {
+			Name  string `json:"name"`
+			Done  bool   `json:"done"`
+			Error *struct {
 				Message string `json:"message"`
 			} `json:"error"`
 			Response *struct {
@@ -293,11 +250,9 @@ func DecodeMediaJobStatus(dialect string, body []byte) (*MediaJobStatus, error) 
 		}
 		st := &MediaJobStatus{ID: g.Name, Status: "running"}
 		if g.Done {
+			st.Status = "succeeded"
 			if g.Error != nil {
-				st.Status = "failed"
-				st.Error = g.Error.Message
-			} else {
-				st.Status = "succeeded"
+				st.Status, st.Error = "failed", g.Error.Message
 			}
 		}
 		if g.Response != nil && g.Response.GenerateVideoResponse != nil {
@@ -308,7 +263,7 @@ func DecodeMediaJobStatus(dialect string, body []byte) (*MediaJobStatus, error) 
 			}
 		}
 		return st, nil
-	default: // OpenAI / Doubao Ark
+	default:
 		var v struct {
 			ID      string `json:"id"`
 			Status  string `json:"status"`
@@ -326,10 +281,7 @@ func DecodeMediaJobStatus(dialect string, body []byte) (*MediaJobStatus, error) 
 		if err := json.Unmarshal(body, &v); err != nil {
 			return nil, err
 		}
-		st := &MediaJobStatus{
-			ID:     v.ID,
-			Status: normMediaJobStatus(v.Status),
-		}
+		st := &MediaJobStatus{ID: v.ID, Status: normMediaJobStatus(v.Status)}
 		if st.Status == "" && (len(v.Data) > 0 || v.URL != "") {
 			st.Status = "succeeded"
 		}

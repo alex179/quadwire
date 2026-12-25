@@ -35,154 +35,81 @@ type DialectProfile struct {
 	ClampTempMax  float64
 }
 
-func dialectProfileOf(dialect string) DialectProfile {
-	switch strings.ToLower(strings.TrimSpace(dialect)) {
-	case DialectDeepSeek:
-		return DialectProfile{
-			Name:          DialectDeepSeek,
-			UseMaxTokens:  true,
-			ThinkingMode:  "thinking_obj",
-			WebSearchMode: "none",
-		}
-	case DialectQwen:
-		return DialectProfile{
-			Name:          DialectQwen,
-			UseMaxTokens:  true,
-			ThinkingMode:  "enable_thinking",
-			WebSearchMode: "enable_search",
-		}
-	case DialectDoubao:
-		return DialectProfile{
-			Name:          DialectDoubao,
-			UseMaxTokens:  true,
-			ThinkingMode:  "thinking_obj",
-			WebSearchMode: "tool_web_search",
-		}
-	case DialectMiniMax:
-		return DialectProfile{
-			Name:          DialectMiniMax,
-			UseMaxTokens:  true,
-			ThinkingMode:  "reasoning_split",
-			WebSearchMode: "none",
-			ClampTempMin:  0.01,
-			ClampTempMax:  1.0,
-		}
-	case DialectGLM:
-		return DialectProfile{
-			Name:          DialectGLM,
-			UseMaxTokens:  true,
-			ThinkingMode:  "thinking_obj",
-			WebSearchMode: "glm_web_search",
-		}
-	case DialectKimi:
-		return DialectProfile{
-			Name:          DialectKimi,
-			UseMaxTokens:  true,
-			ThinkingMode:  "thinking_obj",
-			WebSearchMode: "kimi_web_search",
-		}
-	case DialectHunyuan:
-		return DialectProfile{
-			Name:          DialectHunyuan,
-			UseMaxTokens:  true,
-			ThinkingMode:  "effort",
-			WebSearchMode: "enable_enhancement",
-		}
-	case DialectStepFun:
-		return DialectProfile{
-			Name:          DialectStepFun,
-			UseMaxTokens:  true,
-			ThinkingMode:  "effort",
-			WebSearchMode: "tool_web_search",
-		}
-	case DialectAzure:
-		return DialectProfile{
-			Name:          DialectAzure,
-			UseMaxTokens:  false,
-			ThinkingMode:  "effort",
-			WebSearchMode: "tool_web_search",
-		}
-	case DialectBedrock:
-		return DialectProfile{
-			Name:          DialectBedrock,
-			UseMaxTokens:  true,
-			ThinkingMode:  "effort",
-			WebSearchMode: "none",
-		}
-	case DialectVertex:
-		return DialectProfile{
-			Name:          DialectVertex,
-			UseMaxTokens:  false,
-			ThinkingMode:  "effort",
-			WebSearchMode: "tool_web_search",
-		}
-	default:
-		return DialectProfile{
-			Name:          DialectOpenAI,
-			UseMaxTokens:  false,
-			ThinkingMode:  "effort",
-			WebSearchMode: "tool_web_search",
-		}
-	}
+var dialectProfiles = map[string]DialectProfile{
+	DialectDeepSeek: {Name: DialectDeepSeek, UseMaxTokens: true, ThinkingMode: "thinking_obj", WebSearchMode: "none"},
+	DialectQwen:     {Name: DialectQwen, UseMaxTokens: true, ThinkingMode: "enable_thinking", WebSearchMode: "enable_search"},
+	DialectDoubao:   {Name: DialectDoubao, UseMaxTokens: true, ThinkingMode: "thinking_obj", WebSearchMode: "tool_web_search"},
+	DialectMiniMax:  {Name: DialectMiniMax, UseMaxTokens: true, ThinkingMode: "reasoning_split", WebSearchMode: "none", ClampTempMin: 0.01, ClampTempMax: 1.0},
+	DialectGLM:      {Name: DialectGLM, UseMaxTokens: true, ThinkingMode: "thinking_obj", WebSearchMode: "glm_web_search"},
+	DialectKimi:     {Name: DialectKimi, UseMaxTokens: true, ThinkingMode: "thinking_obj", WebSearchMode: "kimi_web_search"},
+	DialectHunyuan:  {Name: DialectHunyuan, UseMaxTokens: true, ThinkingMode: "effort", WebSearchMode: "enable_enhancement"},
+	DialectStepFun:  {Name: DialectStepFun, UseMaxTokens: true, ThinkingMode: "effort", WebSearchMode: "tool_web_search"},
+	DialectAzure:    {Name: DialectAzure, ThinkingMode: "effort", WebSearchMode: "tool_web_search"},
+	DialectBedrock:  {Name: DialectBedrock, UseMaxTokens: true, ThinkingMode: "effort", WebSearchMode: "none"},
+	DialectVertex:   {Name: DialectVertex, ThinkingMode: "effort", WebSearchMode: "tool_web_search"},
 }
+
+func dialectProfileOf(dialect string) DialectProfile {
+	if p, ok := dialectProfiles[strings.ToLower(strings.TrimSpace(dialect))]; ok {
+		return p
+	}
+	return DialectProfile{Name: DialectOpenAI, ThinkingMode: "effort", WebSearchMode: "tool_web_search"}
+}
+
+type dialectRule struct {
+	dialect string
+	keys    []string
+}
+
+var (
+	urlDialectRules = []dialectRule{
+		{DialectDeepSeek, []string{"deepseek"}},
+		{DialectQwen, []string{"dashscope", "qianwen", "aliyuncs"}},
+		{DialectDoubao, []string{"volces", "volcengine", "ark."}},
+		{DialectMiniMax, []string{"minimax", "minimaxi"}},
+		{DialectGLM, []string{"bigmodel", "zhipu", "z.ai"}},
+		{DialectKimi, []string{"moonshot"}},
+		{DialectHunyuan, []string{"hunyuan", "lkeap"}},
+		{DialectStepFun, []string{"stepfun"}},
+		{DialectAzure, []string{".openai.azure.com", ".cognitiveservices.azure.com"}},
+		{DialectBedrock, []string{"bedrock-runtime.", ".bedrock."}},
+		{DialectVertex, []string{"aiplatform.googleapis.com"}},
+		{DialectAnthropic, []string{"anthropic"}},
+		{DialectGemini, []string{"generativelanguage.googleapis"}},
+	}
+	modelDialectRules = []dialectRule{
+		{DialectDeepSeek, []string{"deepseek"}},
+		{DialectQwen, []string{"qwen"}},
+		{DialectDoubao, []string{"doubao", "ep-"}},
+		{DialectMiniMax, []string{"minimax", "abab"}},
+		{DialectGLM, []string{"glm", "chatglm"}},
+		{DialectKimi, []string{"kimi", "moonshot"}},
+		{DialectHunyuan, []string{"hunyuan"}},
+		{DialectStepFun, []string{"step-"}},
+		{DialectAnthropic, []string{"claude"}},
+		{DialectGemini, []string{"gemini"}},
+	}
+)
 
 // InferDialect detects a vendor dialect from the upstream baseURL and model name.
 func InferDialect(baseURL, model string) string {
-	lowURL := strings.ToLower(baseURL)
-	if u, err := url.Parse(lowURL); err == nil {
+	if u, err := url.Parse(strings.ToLower(baseURL)); err == nil {
 		hostPath := u.Host + u.Path
-		switch {
-		case strings.Contains(hostPath, "deepseek"):
-			return DialectDeepSeek
-		case strings.Contains(hostPath, "dashscope") || strings.Contains(hostPath, "qianwen") || strings.Contains(hostPath, "aliyuncs"):
-			return DialectQwen
-		case strings.Contains(hostPath, "volces") || strings.Contains(hostPath, "volcengine") || strings.Contains(hostPath, "ark."):
-			return DialectDoubao
-		case strings.Contains(hostPath, "minimax") || strings.Contains(hostPath, "minimaxi"):
-			return DialectMiniMax
-		case strings.Contains(hostPath, "bigmodel") || strings.Contains(hostPath, "zhipu") || strings.Contains(hostPath, "z.ai"):
-			return DialectGLM
-		case strings.Contains(hostPath, "moonshot"):
-			return DialectKimi
-		case strings.Contains(hostPath, "hunyuan") || strings.Contains(hostPath, "lkeap"):
-			return DialectHunyuan
-		case strings.Contains(hostPath, "stepfun"):
-			return DialectStepFun
-		case strings.Contains(hostPath, ".openai.azure.com") || strings.Contains(hostPath, ".cognitiveservices.azure.com"):
-			return DialectAzure
-		case strings.Contains(hostPath, "bedrock-runtime.") || strings.Contains(hostPath, ".bedrock."):
-			return DialectBedrock
-		case strings.Contains(hostPath, "aiplatform.googleapis.com"):
-			return DialectVertex
-		case strings.Contains(hostPath, "anthropic"):
-			return DialectAnthropic
-		case strings.Contains(hostPath, "generativelanguage.googleapis"):
-			return DialectGemini
+		for _, r := range urlDialectRules {
+			for _, k := range r.keys {
+				if strings.Contains(hostPath, k) {
+					return r.dialect
+				}
+			}
 		}
 	}
-
 	lowModel := strings.ToLower(strings.TrimSpace(model))
-	switch {
-	case strings.HasPrefix(lowModel, "deepseek"):
-		return DialectDeepSeek
-	case strings.HasPrefix(lowModel, "qwen"):
-		return DialectQwen
-	case strings.HasPrefix(lowModel, "doubao") || strings.HasPrefix(lowModel, "ep-"):
-		return DialectDoubao
-	case strings.HasPrefix(lowModel, "minimax") || strings.HasPrefix(lowModel, "abab"):
-		return DialectMiniMax
-	case strings.HasPrefix(lowModel, "glm") || strings.HasPrefix(lowModel, "chatglm"):
-		return DialectGLM
-	case strings.HasPrefix(lowModel, "kimi") || strings.HasPrefix(lowModel, "moonshot"):
-		return DialectKimi
-	case strings.HasPrefix(lowModel, "hunyuan"):
-		return DialectHunyuan
-	case strings.HasPrefix(lowModel, "step-"):
-		return DialectStepFun
-	case strings.HasPrefix(lowModel, "claude"):
-		return DialectAnthropic
-	case strings.HasPrefix(lowModel, "gemini"):
-		return DialectGemini
+	for _, r := range modelDialectRules {
+		for _, k := range r.keys {
+			if strings.HasPrefix(lowModel, k) {
+				return r.dialect
+			}
+		}
 	}
 	return DialectOpenAI
 }
