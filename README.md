@@ -139,6 +139,10 @@ http.Handle("/v1/", g)
 
 ## Runtime & Performance
 
+Full microbenchmarks, optimization audits, 2M context scaling tables, and
+`-race` stress-gate results are documented in [BENCHMARK.md](BENCHMARK.md) and
+[REVIEW.md](REVIEW.md).
+
 - **Zero-copy SSE & direct JSON encoding**: `sseScanner` uses `ReadSlice('\n')`
   on pooled 32 KiB readers; `chatStreamEncoder`, `anthropicStreamEncoder`,
   `geminiStreamEncoder`, and `responsesStreamEncoder` write delta JSON frames
