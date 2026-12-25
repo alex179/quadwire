@@ -35,6 +35,10 @@ type nonRetryableError struct{ err error }
 func (e *nonRetryableError) Error() string { return e.err.Error() }
 func (e *nonRetryableError) Unwrap() error { return e.err }
 
+type guardrailError struct{ rej *GuardrailRejection }
+
+func (e *guardrailError) Error() string { return e.rej.Message }
+
 func geminiErrStatus(status int) string {
 	switch status {
 	case http.StatusBadRequest, http.StatusRequestEntityTooLarge:
@@ -111,34 +115,14 @@ func requestKey(r *http.Request) string {
 	return r.Header.Get("x-goog-api-key")
 }
 
-// handler composes the guard chain around the endpoint.
+// handler composes the concurrency guard chain around the endpoint.
 func (g *Gateway) handler(next http.HandlerFunc) http.Handler {
-	guards := []func(*routeMux, http.Handler) http.Handler{
-		g.routingUntold, g.readOnlyGuard, g.keySurfaceGuard,
-		g.withCaller, g.keptBodyRequests, g.keyLimited,
-		g.remoteHeld, g.agentHeld,
-		g.keySessions, g.keySlots,
-	}
-	var h http.Handler = next
-	mux := &routeMux{}
-	for i := len(guards) - 1; i >= 0; i-- {
-		h = guards[i](mux, h)
-	}
-	return h
+	return g.keySessions(nil, g.keySlots(nil, next))
 }
 
 type routeMux struct{}
 
 func (m *routeMux) Handler(*http.Request) (any, string) { return nil, "" }
-
-func (g *Gateway) routingUntold(mux *routeMux, n http.Handler) http.Handler    { return n }
-func (g *Gateway) readOnlyGuard(mux *routeMux, n http.Handler) http.Handler    { return n }
-func (g *Gateway) keySurfaceGuard(mux *routeMux, n http.Handler) http.Handler  { return n }
-func (g *Gateway) withCaller(mux *routeMux, n http.Handler) http.Handler       { return n }
-func (g *Gateway) keptBodyRequests(mux *routeMux, n http.Handler) http.Handler { return n }
-func (g *Gateway) keyLimited(mux *routeMux, n http.Handler) http.Handler       { return n }
-func (g *Gateway) remoteHeld(mux *routeMux, n http.Handler) http.Handler       { return n }
-func (g *Gateway) agentHeld(mux *routeMux, n http.Handler) http.Handler        { return n }
 
 func (g *Gateway) keySessions(mux *routeMux, n http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -177,6 +161,8 @@ type attempt struct {
 	path        string
 	rawQuery    string
 	headers     http.Header
+	httpReq     *http.Request
+	startedAt   time.Time
 }
 
 func hasVersionSuffix(base string) bool {
@@ -322,20 +308,22 @@ func upstreamURL(base, proto, clientPath, rawQuery, model string, stream bool) s
 }
 
 func (g *Gateway) isHostShunned(host string) bool {
-	if g == nil || g.shunner == nil || host == "" {
+	cfg := g.config()
+	if cfg.shunner == nil || host == "" {
 		return false
 	}
-	return g.shunner.shunned(host)
+	return cfg.shunner.shunned(host)
 }
 
 func (g *Gateway) tpmWindowFor(who string) *tpmWindow {
-	if g == nil || len(g.tpmWindows) == 0 {
+	cfg := g.config()
+	if len(cfg.tpmWindows) == 0 {
 		return nil
 	}
-	if w := g.tpmWindows[who]; w != nil {
+	if w := cfg.tpmWindows[who]; w != nil {
 		return w
 	}
-	return g.tpmWindows[""]
+	return cfg.tpmWindows[""]
 }
 
 func (g *Gateway) checkTPM(who string, est int) (bool, time.Duration) {
@@ -358,6 +346,13 @@ func (g *Gateway) addTPM(who string, u *Usage) {
 }
 
 func (g *Gateway) serve(w http.ResponseWriter, r *http.Request, body []byte) {
+	reqStart := time.Now()
+	defer func() {
+		if g.histos != nil {
+			g.histos.e2e.observe(time.Since(reqStart))
+		}
+	}()
+	cfg := g.config()
 	g.metrics.requestsTotal.Add(1)
 	clientProto := ProtoOfPath(r.URL.Path)
 	model := peekModel(body)
@@ -367,12 +362,30 @@ func (g *Gateway) serve(w http.ResponseWriter, r *http.Request, body []byte) {
 	if model == "" && clientProto == PBedrock {
 		model = modelFromBedrockPath(r.URL.Path)
 	}
-	cands := g.router.selectFor(model, g.isHostShunned)
+	cands := cfg.router.selectFor(model, g.isHostShunned)
 	if len(cands) == 0 {
 		g.metrics.errors5xx.Add(1)
 		writeProtoError(w, clientProto, http.StatusServiceUnavailable, "upstream_error", "no upstream candidate available for model")
 		return
 	}
+
+	ctx := r.Context()
+	var endTrace func(TraceResult)
+	if cfg.traceHook != nil {
+		ctx, endTrace = cfg.traceHook.Start(ctx, TraceInfo{
+			Model:         model,
+			ClientProto:   clientProto,
+			UpstreamProto: cands[0].Proto,
+			Candidate:     cands[0].Name,
+		})
+	}
+	var traceRes TraceResult
+	defer func() {
+		if endTrace != nil {
+			traceRes.Duration = time.Since(reqStart)
+			endTrace(traceRes)
+		}
+	}()
 
 	maxAttempts := len(cands)
 	if maxAttempts < 3 {
@@ -421,18 +434,26 @@ func (g *Gateway) serve(w http.ResponseWriter, r *http.Request, body []byte) {
 			path:        r.URL.Path,
 			rawQuery:    r.URL.RawQuery,
 			headers:     r.Header,
+			httpReq:     r,
+			startedAt:   reqStart,
 		}
 
-		lastRes, lastErrBody, wrote, lastErr = g.attemptOnceCandidate(r.Context(), w, cand, candAttr, body)
+		lastRes, lastErrBody, wrote, lastErr = g.attemptOnceCandidate(ctx, cfg, w, cand, candAttr, body, &traceRes)
 		if wrote {
+			if lastRes != nil {
+				traceRes.StatusCode = lastRes.StatusCode
+			} else {
+				traceRes.StatusCode = http.StatusOK
+			}
 			return
 		}
 		if lastErr != nil {
+			var ge *guardrailError
 			var ce *clientError
 			var rr *rpmRefused
 			var tr *tpmRefused
 			var nr *nonRetryableError
-			if errors.As(lastErr, &ce) {
+			if errors.As(lastErr, &ge) || errors.As(lastErr, &ce) {
 				g.metrics.errors4xx.Add(1)
 				break
 			}
@@ -467,17 +488,32 @@ func (g *Gateway) serve(w http.ResponseWriter, r *http.Request, body []byte) {
 	}
 
 	if lastErr != nil {
+		traceRes.Err = lastErr
+		var ge *guardrailError
 		var ce *clientError
 		var rr *rpmRefused
 		var tr *tpmRefused
 		switch {
+		case errors.As(lastErr, &ge):
+			st := ge.rej.StatusCode
+			if st <= 0 {
+				st = http.StatusBadRequest
+			}
+			et := ge.rej.ErrType
+			if et == "" {
+				et = "policy_violation"
+			}
+			traceRes.StatusCode = st
+			writeProtoError(w, clientProto, st, et, ge.rej.Message)
 		case errors.As(lastErr, &ce):
+			traceRes.StatusCode = http.StatusBadRequest
 			writeProtoError(w, clientProto, http.StatusBadRequest, "invalid_request_error", ce.Error())
 		case errors.As(lastErr, &rr):
 			secs := int(rr.RetryAfter().Seconds())
 			if secs < 1 {
 				secs = 1
 			}
+			traceRes.StatusCode = http.StatusTooManyRequests
 			w.Header().Set("Retry-After", strconv.Itoa(secs))
 			writeProtoError(w, clientProto, http.StatusTooManyRequests, "rate_limit_error", rr.Error())
 		case errors.As(lastErr, &tr):
@@ -485,14 +521,17 @@ func (g *Gateway) serve(w http.ResponseWriter, r *http.Request, body []byte) {
 			if secs < 1 {
 				secs = 1
 			}
+			traceRes.StatusCode = http.StatusTooManyRequests
 			w.Header().Set("Retry-After", strconv.Itoa(secs))
 			writeProtoError(w, clientProto, http.StatusTooManyRequests, "rate_limit_error", tr.Error())
 		default:
+			traceRes.StatusCode = http.StatusBadGateway
 			writeProtoError(w, clientProto, http.StatusBadGateway, "upstream_error", lastErr.Error())
 		}
 		return
 	}
 	if lastRes != nil {
+		traceRes.StatusCode = lastRes.StatusCode
 		if ct := lastRes.Header.Get("Content-Type"); ct != "" {
 			w.Header().Set("Content-Type", ct)
 		} else {
@@ -504,19 +543,24 @@ func (g *Gateway) serve(w http.ResponseWriter, r *http.Request, body []byte) {
 }
 
 func (g *Gateway) attempt(ctx context.Context, w io.Writer, a attempt, body []byte) (*http.Response, error) {
-	cand := g.router.primary()
-	res, _, _, err := g.attemptOnceCandidate(ctx, w, cand, a, body)
+	cfg := g.config()
+	cand := cfg.router.primary()
+	var tr TraceResult
+	res, _, _, err := g.attemptOnceCandidate(ctx, cfg, w, cand, a, body, &tr)
 	return res, err
 }
 
-func (g *Gateway) attemptOnceCandidate(ctx context.Context, w io.Writer, cand *Candidate, a attempt, body []byte) (*http.Response, []byte, bool, error) {
+func (g *Gateway) attemptOnceCandidate(ctx context.Context, cfg *gatewayConfig, w io.Writer, cand *Candidate, a attempt, body []byte, traceRes *TraceResult) (*http.Response, []byte, bool, error) {
+	if cfg == nil {
+		cfg = g.config()
+	}
 	if cand == nil {
 		cand = &Candidate{
-			Name:    g.provider,
-			BaseURL: g.base,
-			Proto:   g.upstreamProto,
-			Dialect: g.upstreamDialect,
-			APIKey:  g.upstreamAPIKey,
+			Name:    cfg.provider,
+			BaseURL: cfg.base,
+			Proto:   cfg.upstreamProto,
+			Dialect: cfg.upstreamDialect,
+			APIKey:  cfg.upstreamAPIKey,
 		}
 	}
 	post := func(targetURL string, b []byte, autoBetas []string) (*http.Response, error) {
@@ -550,6 +594,20 @@ func (g *Gateway) attemptOnceCandidate(ctx context.Context, w io.Writer, cand *C
 		if a.model != "" && a.origModel != "" && a.model != a.origModel {
 			sendBody = rewriteJSONModel(body, a.model)
 		}
+		if len(cfg.guardrails) > 0 {
+			if reqIR, perr := Parse(a.ClientProto, sendBody); perr == nil {
+				if reqIR.Model == "" {
+					reqIR.Model = a.model
+				}
+				if rej := runRequestGuardrails(ctx, cfg.guardrails, reqIR, a.httpReq); rej != nil {
+					return nil, nil, false, &guardrailError{rej: rej}
+				}
+				dialect := ResolveDialect(cand.Dialect, cand.BaseURL, reqIR.Model)
+				if rebuilt, berr := BuildWithDialect(a.proto, dialect, reqIR); berr == nil {
+					sendBody = rebuilt
+				}
+			}
+		}
 		targetURL := upstreamURLForCandidate(cand, a.proto, a.path, a.rawQuery, a.model, false)
 		res, err := post(targetURL, sendBody, nil)
 		if err != nil {
@@ -569,10 +627,34 @@ func (g *Gateway) attemptOnceCandidate(ctx context.Context, w io.Writer, cand *C
 			}
 		}
 		sniffer := newUsageSniffer(a.proto)
-		copyWithFlush(io.MultiWriter(w, sniffer), res.Body)
+		startT := a.startedAt
+		if startT.IsZero() {
+			startT = time.Now()
+		}
+		tw := newTTFTWriter(w, startT)
+		copyWithFlush(io.MultiWriter(tw, sniffer), res.Body)
 		u := sniffer.Finish()
 		g.addTPM(a.provider, u)
-		g.record(a, sniffer.sawSSE, u)
+		cost := g.record(a, sniffer.sawSSE, u)
+		if ttft, ok := tw.ttft(); ok {
+			if g.histos != nil {
+				g.histos.ttft.observe(ttft)
+			}
+			if traceRes != nil {
+				traceRes.TTFT = ttft
+			}
+			if sniffer.sawSSE && u != nil && u.Completion > 1 {
+				if tpot, ok2 := tw.tpot(u.Completion); ok2 {
+					if g.histos != nil {
+						g.histos.tpot.observe(tpot)
+					}
+				}
+			}
+		}
+		if traceRes != nil && u != nil {
+			traceRes.Usage = *u
+			traceRes.CostUSD = cost
+		}
 		return res, nil, true, nil
 	}
 
@@ -587,6 +669,11 @@ func (g *Gateway) attemptOnceCandidate(ctx context.Context, w io.Writer, cand *C
 	}
 	if a.model != "" {
 		req.Model = a.model
+	}
+	if len(cfg.guardrails) > 0 {
+		if rej := runRequestGuardrails(ctx, cfg.guardrails, req, a.httpReq); rej != nil {
+			return nil, nil, false, &guardrailError{rej: rej}
+		}
 	}
 	dialect := ResolveDialect(cand.Dialect, cand.BaseURL, req.Model)
 	if req.Dialect == "" {
@@ -625,18 +712,42 @@ func (g *Gateway) attemptOnceCandidate(ctx context.Context, w io.Writer, cand *C
 				rw.WriteHeader(res.StatusCode)
 			}
 		}
-		u, derr := TranslateStream(a.proto, a.ClientProto, res.Body, w)
+		startT := a.startedAt
+		if startT.IsZero() {
+			startT = time.Now()
+		}
+		tw := newTTFTWriter(w, startT)
+		u, derr := TranslateStream(a.proto, a.ClientProto, res.Body, tw)
 		if derr != nil {
 			return res, nil, true, derr
 		}
 		g.addTPM(a.provider, u)
-		g.record(a, true, u)
+		cost := g.record(a, true, u)
+		if ttft, ok := tw.ttft(); ok {
+			if g.histos != nil {
+				g.histos.ttft.observe(ttft)
+			}
+			if traceRes != nil {
+				traceRes.TTFT = ttft
+			}
+			if u != nil && u.Completion > 1 {
+				if tpot, ok2 := tw.tpot(u.Completion); ok2 {
+					if g.histos != nil {
+						g.histos.tpot.observe(tpot)
+					}
+				}
+			}
+		}
+		if traceRes != nil && u != nil {
+			traceRes.Usage = *u
+			traceRes.CostUSD = cost
+		}
 		return res, nil, true, nil
 	}
 
 	maxResp := maxWholeRespBytes
-	if g.maxBodyBytes > maxResp {
-		maxResp = g.maxBodyBytes
+	if cfg.maxBodyBytes > maxResp {
+		maxResp = cfg.maxBodyBytes
 	}
 	upBytes, rerr := io.ReadAll(io.LimitReader(res.Body, maxResp))
 	if rerr != nil {
@@ -645,6 +756,11 @@ func (g *Gateway) attemptOnceCandidate(ctx context.Context, w io.Writer, cand *C
 	resp, derr := DecodeWhole(a.proto, upBytes)
 	if derr != nil {
 		return res, nil, false, &nonRetryableError{err: derr}
+	}
+	if len(cfg.guardrails) > 0 {
+		if rej := runResponseGuardrails(ctx, cfg.guardrails, resp); rej != nil {
+			return nil, nil, false, &guardrailError{rej: rej}
+		}
 	}
 	out, eerr := EncodeWhole(a.ClientProto, resp)
 	if eerr != nil {
@@ -659,7 +775,11 @@ func (g *Gateway) attemptOnceCandidate(ctx context.Context, w io.Writer, cand *C
 	_, _ = w.Write(out)
 	if resp.Usage.Counted {
 		g.addTPM(a.provider, &resp.Usage)
-		g.record(a, false, &resp.Usage)
+		cost := g.record(a, false, &resp.Usage)
+		if traceRes != nil {
+			traceRes.Usage = resp.Usage
+			traceRes.CostUSD = cost
+		}
 	}
 	return res, nil, true, nil
 }
@@ -707,10 +827,11 @@ func (g *Gateway) setUpstreamAuthHeaders(dst, src http.Header, cand *Candidate, 
 	if v := src.Get("X-Quadwire-Who"); v != "" {
 		dst.Set("X-Quadwire-Who", v)
 	}
+	cfg := g.config()
 	apiKey := ""
-	candBase := g.base
-	candDialect := g.upstreamDialect
-	candName := g.provider
+	candBase := cfg.base
+	candDialect := cfg.upstreamDialect
+	candName := cfg.provider
 	if cand != nil {
 		apiKey = cand.APIKey
 		candBase = cand.BaseURL
@@ -718,7 +839,7 @@ func (g *Gateway) setUpstreamAuthHeaders(dst, src http.Header, cand *Candidate, 
 		candName = cand.Name
 	}
 	if apiKey == "" {
-		apiKey = g.upstreamAPIKey
+		apiKey = cfg.upstreamAPIKey
 	}
 	resolvedDialect := ResolveDialect(candDialect, candBase, "")
 	if apiKey != "" {
@@ -776,11 +897,12 @@ func (g *Gateway) setUpstreamAuthHeaders(dst, src http.Header, cand *Candidate, 
 // /models, /images/*, multipart /audio/*, /files, /batches) without buffering,
 // with candidate failover on retryable idempotent GET/HEAD/DELETE requests.
 func (g *Gateway) serveHTTPPassthrough(w http.ResponseWriter, r *http.Request) {
+	cfg := g.config()
 	g.metrics.requestsTotal.Add(1)
 	g.metrics.nonChatTotal.Add(1)
-	cands := g.router.selectFor("", g.isHostShunned)
+	cands := cfg.router.selectFor("", g.isHostShunned)
 	if len(cands) == 0 {
-		if p := g.router.primary(); p != nil {
+		if p := cfg.router.primary(); p != nil {
 			cands = []*Candidate{p}
 		}
 	}
@@ -802,9 +924,9 @@ func (g *Gateway) serveHTTPPassthrough(w http.ResponseWriter, r *http.Request) {
 		if idx > 0 {
 			g.metrics.failoversTotal.Add(1)
 		}
-		base := g.base
-		proto := g.upstreamProto
-		provider := g.provider
+		base := cfg.base
+		proto := cfg.upstreamProto
+		provider := cfg.provider
 		if cand != nil {
 			base = cand.BaseURL
 			proto = cand.Proto
@@ -898,6 +1020,7 @@ func (g *Gateway) serveHTTPPassthrough(w http.ResponseWriter, r *http.Request) {
 }
 
 func (g *Gateway) serveEmbed(w http.ResponseWriter, r *http.Request, body []byte) {
+	cfg := g.config()
 	g.metrics.requestsTotal.Add(1)
 	g.metrics.embedTotal.Add(1)
 	clientProto := protoOfEmbedPath(r.URL.Path)
@@ -905,9 +1028,9 @@ func (g *Gateway) serveEmbed(w http.ResponseWriter, r *http.Request, body []byte
 	if model == "" && clientProto == PGemini {
 		model = modelFromGeminiPath(r.URL.Path)
 	}
-	cands := g.router.selectFor(model, g.isHostShunned)
+	cands := cfg.router.selectFor(model, g.isHostShunned)
 	if len(cands) == 0 {
-		if p := g.router.primary(); p != nil {
+		if p := cfg.router.primary(); p != nil {
 			cands = []*Candidate{p}
 		}
 	}
@@ -989,8 +1112,8 @@ func (g *Gateway) serveEmbed(w http.ResponseWriter, r *http.Request, body []byte
 			continue
 		}
 		maxResp := maxWholeRespBytes
-		if g.maxBodyBytes > maxResp {
-			maxResp = g.maxBodyBytes
+		if cfg.maxBodyBytes > maxResp {
+			maxResp = cfg.maxBodyBytes
 		}
 		raw, rerr := io.ReadAll(io.LimitReader(res.Body, maxResp))
 		res.Body.Close()
@@ -1075,6 +1198,7 @@ func (g *Gateway) serveEmbed(w http.ResponseWriter, r *http.Request, body []byte
 }
 
 func (g *Gateway) serveRerank(w http.ResponseWriter, r *http.Request, body []byte) {
+	cfg := g.config()
 	g.metrics.requestsTotal.Add(1)
 	g.metrics.nonChatTotal.Add(1)
 	clientProto := protoOfRerankPath(r.URL.Path)
@@ -1083,9 +1207,9 @@ func (g *Gateway) serveRerank(w http.ResponseWriter, r *http.Request, body []byt
 		writeProtoError(w, PChat, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return
 	}
-	cands := g.router.selectFor(reqIR.Model, g.isHostShunned)
+	cands := cfg.router.selectFor(reqIR.Model, g.isHostShunned)
 	if len(cands) == 0 {
-		if p := g.router.primary(); p != nil {
+		if p := cfg.router.primary(); p != nil {
 			cands = []*Candidate{p}
 		}
 	}
@@ -1192,6 +1316,7 @@ func (g *Gateway) serveRerank(w http.ResponseWriter, r *http.Request, body []byt
 }
 
 func (g *Gateway) serveCountTokens(w http.ResponseWriter, r *http.Request, body []byte) {
+	cfg := g.config()
 	g.metrics.requestsTotal.Add(1)
 	g.metrics.nonChatTotal.Add(1)
 	clientProto := PAnthropic
@@ -1202,9 +1327,9 @@ func (g *Gateway) serveCountTokens(w http.ResponseWriter, r *http.Request, body 
 	if model == "" && clientProto == PGemini {
 		model = modelFromGeminiPath(r.URL.Path)
 	}
-	cands := g.router.selectFor(model, g.isHostShunned)
+	cands := cfg.router.selectFor(model, g.isHostShunned)
 	if len(cands) == 0 {
-		if p := g.router.primary(); p != nil {
+		if p := cfg.router.primary(); p != nil {
 			cands = []*Candidate{p}
 		}
 	}

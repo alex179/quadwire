@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -19,7 +20,7 @@ import (
 // transport chain, the IR — is internal; a caller configures and runs it.
 
 // Version is the SDK version.
-const Version = "0.5.0"
+const Version = "0.6.0"
 
 // defaultMaxBodyBytes caps incoming request bodies at 32 MiB.
 const defaultMaxBodyBytes int64 = 32 << 20
@@ -35,6 +36,7 @@ type Record struct {
 	UpstreamProto string
 	Stream        bool
 	Usage         Usage
+	CostUSD       float64
 	At            time.Time
 }
 
@@ -94,6 +96,13 @@ type Options struct {
 	// Vertex configures Google Cloud Vertex AI credentials and regional routing
 	// when routing to Vertex AI without explicit per-candidate configuration.
 	Vertex *VertexAuth
+	// Pricing configures USD per-million-token pricing used for Record.CostUSD
+	// and Prometheus/Stats cost counters. Nil uses DefaultPricingTable().
+	Pricing PricingTable
+	// Guardrails installs request/response validation and PII redaction hooks.
+	Guardrails []Guardrail
+	// TraceHook observes request lifecycle start/finish for OTel/tracing.
+	TraceHook TraceHook
 }
 
 // rtAdapter lifts an http.RoundTripper onto the internal chain interface.
@@ -103,61 +112,69 @@ func (a rtAdapter) RoundTrip(r *http.Request) (*http.Response, error) {
 	return a.rt.RoundTrip(r)
 }
 
-// Gateway is the runtime: the guard chain, the IR seam, and the attempt
-// loop, wired from Options.
-type Gateway struct {
-	slots           *keySlotGate
-	sessions        *sessionCap
-	rt              roundTripper
-	ownTransport    *http.Transport
-	facts           FactSink
+type gatewayConfig struct {
 	base            string
-	chain           roundTripper
-	shunner         *codexSocket
-	router          *candidateRouter
-	tpmWindows      map[string]*tpmWindow
-	metrics         gatewayMetrics
 	upstreamProto   string
 	upstreamDialect string
 	provider        string
 	upstreamAPIKey  string
 	maxBodyBytes    int64
-	h               http.Handler
-	idSeq           atomic.Uint64
+	stall           time.Duration
+	shunTick        time.Duration
+	chain           roundTripper
+	shunner         *codexSocket
+	router          *candidateRouter
+	tpmWindows      map[string]*tpmWindow
+	pricing         PricingTable
+	guardrails      []Guardrail
+	traceHook       TraceHook
 }
 
-// NewGateway wires the runtime.
-func NewGateway(o Options) *Gateway {
-	if o.BaseURL == "" {
-		o.BaseURL = "https://api.openai.com"
+// Gateway is the runtime: the guard chain, the IR seam, and the attempt
+// loop, wired from Options.
+type Gateway struct {
+	slots        *keySlotGate
+	sessions     *sessionCap
+	rt           roundTripper
+	ownTransport *http.Transport
+	facts        FactSink
+	base         string
+	cfg          atomic.Pointer[gatewayConfig]
+	metrics      gatewayMetrics
+	histos       *gatewayHistograms
+	h            http.Handler
+	idSeq        atomic.Uint64
+}
+
+func buildGatewayConfig(o Options, rt roundTripper, fallbackStall, fallbackShun time.Duration) *gatewayConfig {
+	base := o.BaseURL
+	if base == "" {
+		base = "https://api.openai.com"
 	}
-	o.BaseURL = strings.TrimRight(o.BaseURL, "/")
-	rt := o.RT
-	var ownTR *http.Transport
-	if rt == nil {
-		if dt, ok := http.DefaultTransport.(*http.Transport); ok {
-			cloned := dt.Clone()
-			cloned.MaxIdleConns = 256
-			cloned.MaxIdleConnsPerHost = 128
-			cloned.IdleConnTimeout = 90 * time.Second
-			ownTR = cloned
-			rt = cloned
+	base = strings.TrimRight(base, "/")
+	stall := o.Stall
+	if stall <= 0 {
+		if fallbackStall > 0 {
+			stall = fallbackStall
 		} else {
-			rt = http.DefaultTransport
+			stall = bodyStall
 		}
 	}
-	if o.Stall <= 0 {
-		o.Stall = bodyStall
+	shunTick := o.ShunTick
+	if shunTick <= 0 {
+		if fallbackShun > 0 {
+			shunTick = fallbackShun
+		} else {
+			shunTick = 30 * time.Second
+		}
 	}
-	if o.ShunTick <= 0 {
-		o.ShunTick = 30 * time.Second
-	}
-	if o.UpstreamProto == "" {
-		o.UpstreamProto = PChat
+	upProto := o.UpstreamProto
+	if upProto == "" {
+		upProto = PChat
 	}
 	provider := o.ProviderName
 	if provider == "" {
-		if u, err := url.Parse(o.BaseURL); err == nil && u.Host != "" {
+		if u, err := url.Parse(base); err == nil && u.Host != "" {
 			provider = u.Host
 		} else {
 			provider = "upstream"
@@ -179,8 +196,8 @@ func NewGateway(o Options) *Gateway {
 	if len(cands) == 0 {
 		cands = []Candidate{{
 			Name:    provider,
-			BaseURL: o.BaseURL,
-			Proto:   o.UpstreamProto,
+			BaseURL: base,
+			Proto:   upProto,
 			Dialect: o.UpstreamDialect,
 			APIKey:  o.UpstreamAPIKey,
 			Headers: o.UpstreamHeaders,
@@ -188,24 +205,61 @@ func NewGateway(o Options) *Gateway {
 			Vertex:  o.Vertex,
 		}}
 	}
-	chain, shunner := newChainWithShun(windows, rtAdapter{rt: rt}, o.Stall, o.ShunTick)
-	g := &Gateway{
-		slots:           newKeySlotGate(),
-		sessions:        &sessionCap{caps: map[string]int{}, out: map[string]int{}},
-		rt:              rtAdapter{rt: rt},
-		ownTransport:    ownTR,
-		facts:           o.FactSink,
-		base:            o.BaseURL,
-		upstreamProto:   o.UpstreamProto,
+	pricing := o.Pricing
+	if pricing == nil {
+		pricing = DefaultPricingTable()
+	}
+	var gs []Guardrail
+	if len(o.Guardrails) > 0 {
+		gs = append([]Guardrail(nil), o.Guardrails...)
+	}
+	chain, shunner := newChainWithShun(windows, rt, stall, shunTick)
+	return &gatewayConfig{
+		base:            base,
+		upstreamProto:   upProto,
 		upstreamDialect: o.UpstreamDialect,
 		provider:        provider,
 		upstreamAPIKey:  o.UpstreamAPIKey,
 		maxBodyBytes:    maxBody,
+		stall:           stall,
+		shunTick:        shunTick,
 		chain:           chain,
 		shunner:         shunner,
 		router:          newCandidateRouter(cands),
 		tpmWindows:      tpmWins,
+		pricing:         pricing,
+		guardrails:      gs,
+		traceHook:       o.TraceHook,
 	}
+}
+
+// NewGateway wires the runtime.
+func NewGateway(o Options) *Gateway {
+	rt := o.RT
+	var ownTR *http.Transport
+	if rt == nil {
+		if dt, ok := http.DefaultTransport.(*http.Transport); ok {
+			cloned := dt.Clone()
+			cloned.MaxIdleConns = 256
+			cloned.MaxIdleConnsPerHost = 128
+			cloned.IdleConnTimeout = 90 * time.Second
+			ownTR = cloned
+			rt = cloned
+		} else {
+			rt = http.DefaultTransport
+		}
+	}
+	rtWrap := rtAdapter{rt: rt}
+	cfg := buildGatewayConfig(o, rtWrap, 0, 0)
+	g := &Gateway{
+		slots:        newKeySlotGate(),
+		sessions:     &sessionCap{caps: map[string]int{}, out: map[string]int{}},
+		rt:           rtWrap,
+		ownTransport: ownTR,
+		facts:        o.FactSink,
+		histos:       newGatewayHistograms(),
+	}
+	g.cfg.Store(cfg)
 	if g.facts == nil {
 		dir := o.DataDir
 		if dir == "" {
@@ -215,13 +269,45 @@ func NewGateway(o Options) *Gateway {
 		g.facts = newFileSink(dir)
 	}
 	if o.KeyConcurrency > 0 {
-		g.slots.defaultCap = o.KeyConcurrency
+		g.slots.setDefaultCap(o.KeyConcurrency)
 	}
 	if o.MaxSessions > 0 {
-		g.sessions.defaultCap = o.MaxSessions
+		g.sessions.setDefaultCap(o.MaxSessions)
 	}
 	g.h = g.buildHandler()
 	return g
+}
+
+func (g *Gateway) config() *gatewayConfig {
+	if g == nil {
+		return &gatewayConfig{}
+	}
+	if c := g.cfg.Load(); c != nil {
+		return c
+	}
+	return &gatewayConfig{base: g.base}
+}
+
+// Reload atomically replaces the gateway's routing candidates, RPM/TPM windows,
+// pricing table, guardrails, and trace hook without dropping active connections
+// or resetting cumulative stats.
+func (g *Gateway) Reload(o Options) {
+	if g == nil {
+		return
+	}
+	prev := g.config()
+	rt := g.rt
+	if o.RT != nil {
+		rt = rtAdapter{rt: o.RT}
+	}
+	next := buildGatewayConfig(o, rt, prev.stall, prev.shunTick)
+	g.cfg.Store(next)
+	if o.KeyConcurrency > 0 {
+		g.slots.setDefaultCap(o.KeyConcurrency)
+	}
+	if o.MaxSessions > 0 {
+		g.sessions.setDefaultCap(o.MaxSessions)
+	}
 }
 
 func (g *Gateway) buildHandler() http.Handler {
@@ -233,7 +319,8 @@ func (g *Gateway) buildHandler() http.Handler {
 			g.serveHTTPPassthrough(w, r)
 			return
 		}
-		maxBytes := g.maxBodyBytes
+		cfg := g.config()
+		maxBytes := cfg.maxBodyBytes
 		if maxBytes <= 0 {
 			maxBytes = defaultMaxBodyBytes
 		}
@@ -298,8 +385,8 @@ func (g *Gateway) Close() error {
 	return nil
 }
 
-// record hands one fact row to the sink.
-func (g *Gateway) record(a attempt, stream bool, u *Usage) {
+// record hands one fact row to the sink and returns the computed USD cost.
+func (g *Gateway) record(a attempt, stream bool, u *Usage) float64 {
 	now := time.Now()
 	rec := Record{
 		ID:            fmt.Sprintf("%s#%d-%d", a.model, now.UnixMicro(), g.idSeq.Add(1)),
@@ -313,14 +400,20 @@ func (g *Gateway) record(a attempt, stream bool, u *Usage) {
 	if u != nil {
 		rec.Usage = *u
 		g.metrics.addUsage(u)
+		cost := CalculateCost(g.config().pricing, a.model, *u)
+		if cost > 0 {
+			rec.CostUSD = cost
+			g.metrics.totalCostMicros.Add(int64(math.Round(cost * 1e6)))
+		}
 	}
 	g.facts.Record(rec)
+	return rec.CostUSD
 }
 
 // transport is the chain the attempt posts through.
 func (g *Gateway) transport() roundTripper {
-	if g.chain != nil {
-		return g.chain
+	if cfg := g.config(); cfg.chain != nil {
+		return cfg.chain
 	}
 	return g.rt
 }

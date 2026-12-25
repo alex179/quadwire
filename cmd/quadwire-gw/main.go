@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -34,6 +35,9 @@ func main() {
 	tpm := flag.Int("tpm", 0, "tokens per minute under the empty who (0 = unlimited)")
 	maxBody := flag.Int64("max-body", 0, "max request body bytes (0 = 32 MiB)")
 	statsPath := flag.String("stats-path", "", "optional HTTP GET endpoint returning gateway stats JSON")
+	metricsPath := flag.String("metrics-path", "", "optional HTTP GET endpoint serving Prometheus metrics")
+	guardrailPII := flag.Bool("guardrail-pii", false, "redact emails, phone numbers, and API keys from request text")
+	allowModels := flag.String("allow-models", "", "comma-separated model allowlist patterns (e.g. gpt-4o*,claude-*)")
 	flag.Parse()
 
 	opts := qw.Options{
@@ -46,6 +50,20 @@ func main() {
 		MaxSessions:     *sessions,
 		MaxBodyBytes:    *maxBody,
 	}
+	if *guardrailPII {
+		opts.Guardrails = append(opts.Guardrails, qw.NewPIIRedactGuardrail())
+	}
+	if strings.TrimSpace(*allowModels) != "" {
+		var pats []string
+		for _, p := range strings.Split(*allowModels, ",") {
+			if p = strings.TrimSpace(p); p != "" {
+				pats = append(pats, p)
+			}
+		}
+		if len(pats) > 0 {
+			opts.Guardrails = append(opts.Guardrails, qw.NewModelAllowlistGuardrail(pats))
+		}
+	}
 	if *rpm > 0 {
 		opts.RPMWindows = map[string]int{"": *rpm}
 	}
@@ -57,11 +75,16 @@ func main() {
 	defer g.Close()
 
 	var handler http.Handler = g
-	if *statsPath != "" {
+	if *statsPath != "" || *metricsPath != "" {
+		promH := g.PrometheusHandler()
 		handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.Method == http.MethodGet && r.URL.Path == *statsPath {
+			if r.Method == http.MethodGet && *statsPath != "" && r.URL.Path == *statsPath {
 				w.Header().Set("Content-Type", "application/json")
 				_ = json.NewEncoder(w).Encode(g.Stats())
+				return
+			}
+			if r.Method == http.MethodGet && *metricsPath != "" && r.URL.Path == *metricsPath {
+				promH.ServeHTTP(w, r)
 				return
 			}
 			g.ServeHTTP(w, r)

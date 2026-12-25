@@ -11,6 +11,7 @@ type GatewayStats struct {
 	EmbedTotal       int64
 	NonChatTotal     int64
 	FailoversTotal   int64
+	CacheHitsTotal   int64
 	Errors4xx        int64
 	Errors429        int64
 	Errors5xx        int64
@@ -19,6 +20,7 @@ type GatewayStats struct {
 	CompletionTokens int64
 	CachedReadTokens int64
 	ReasoningTokens  int64
+	TotalCostMicros  int64
 }
 
 type gatewayMetrics struct {
@@ -28,6 +30,7 @@ type gatewayMetrics struct {
 	embedTotal       atomic.Int64
 	nonChatTotal     atomic.Int64
 	failoversTotal   atomic.Int64
+	cacheHitsTotal   atomic.Int64
 	errors4xx        atomic.Int64
 	errors429        atomic.Int64
 	errors5xx        atomic.Int64
@@ -36,6 +39,7 @@ type gatewayMetrics struct {
 	completionTokens atomic.Int64
 	cachedReadTokens atomic.Int64
 	reasoningTokens  atomic.Int64
+	totalCostMicros  atomic.Int64
 }
 
 func (m *gatewayMetrics) addUsage(u *Usage) {
@@ -64,6 +68,7 @@ func (m *gatewayMetrics) snapshot() GatewayStats {
 		EmbedTotal:       m.embedTotal.Load(),
 		NonChatTotal:     m.nonChatTotal.Load(),
 		FailoversTotal:   m.failoversTotal.Load(),
+		CacheHitsTotal:   m.cacheHitsTotal.Load(),
 		Errors4xx:        m.errors4xx.Load(),
 		Errors429:        m.errors429.Load(),
 		Errors5xx:        m.errors5xx.Load(),
@@ -72,6 +77,7 @@ func (m *gatewayMetrics) snapshot() GatewayStats {
 		CompletionTokens: m.completionTokens.Load(),
 		CachedReadTokens: m.cachedReadTokens.Load(),
 		ReasoningTokens:  m.reasoningTokens.Load(),
+		TotalCostMicros:  m.totalCostMicros.Load(),
 	}
 }
 

@@ -29,6 +29,7 @@ type Options struct {
 	OriginPatterns  []string
 	HTTPClient      *http.Client
 	ProviderName    string
+	Pricing         qw.PricingTable
 }
 
 // Proxy relays bidirectional WebSocket realtime sessions with session capping,
@@ -347,6 +348,10 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		usageMu.Lock()
 		u := totalUsage
 		usageMu.Unlock()
+		cost := 0.0
+		if len(p.opts.Pricing) > 0 && u.Counted {
+			cost = qw.CalculateCost(p.opts.Pricing, model, u)
+		}
 		p.opts.FactSink.Record(qw.Record{
 			ID:            "rt-" + time.Now().UTC().Format("20060102150405") + "#" + jsonUint(p.idSeq.Add(1)),
 			Provider:      p.provider,
@@ -355,6 +360,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			UpstreamProto: p.upProto,
 			Stream:        true,
 			Usage:         u,
+			CostUSD:       cost,
 			At:            time.Now(),
 		})
 	}

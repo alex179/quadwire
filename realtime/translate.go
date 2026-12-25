@@ -48,6 +48,8 @@ func (t *wsTranslator) openAIToGeminiClient(frame []byte) [][]byte {
 			Instructions string   `json:"instructions,omitempty"`
 			Modalities   []string `json:"modalities,omitempty"`
 			Voice        string   `json:"voice,omitempty"`
+			TurnDetection json.RawMessage `json:"turn_detection,omitempty"`
+			InputAudioTranscription json.RawMessage `json:"input_audio_transcription,omitempty"`
 			Tools        []struct {
 				Type        string          `json:"type,omitempty"`
 				Name        string          `json:"name,omitempty"`
@@ -61,8 +63,9 @@ func (t *wsTranslator) openAIToGeminiClient(frame []byte) [][]byte {
 			CallID  string `json:"call_id,omitempty"`
 			Output  string `json:"output,omitempty"`
 			Content []struct {
-				Type string `json:"type"`
-				Text string `json:"text,omitempty"`
+				Type     string `json:"type"`
+				Text     string `json:"text,omitempty"`
+				ImageURL string `json:"image_url,omitempty"`
 			} `json:"content,omitempty"`
 		} `json:"item,omitempty"`
 	}
@@ -150,6 +153,10 @@ func (t *wsTranslator) openAIToGeminiClient(frame []byte) [][]byte {
 			},
 		})
 		return [][]byte{b}
+	case "input_audio_buffer.clear":
+		return [][]byte{[]byte(`{"realtimeInput":{"activityEnd":{}}}`)}
+	case "conversation.item.truncate":
+		return [][]byte{[]byte(`{"realtimeInput":{"activityEnd":{}}}`)}
 	case "response.cancel":
 		return [][]byte{[]byte(`{"realtimeInput":{"activityEnd":{}}}`)}
 	case "conversation.item.create":
@@ -172,28 +179,50 @@ func (t *wsTranslator) openAIToGeminiClient(frame []byte) [][]byte {
 			return [][]byte{b}
 		}
 		var parts []map[string]any
+		var mediaChunks []map[string]any
 		for _, c := range ev.Item.Content {
 			if c.Text != "" {
 				parts = append(parts, map[string]any{"text": c.Text})
 			}
+			if c.Type == "input_image" && c.ImageURL != "" {
+				mime := "image/jpeg"
+				data := c.ImageURL
+				if strings.HasPrefix(data, "data:") {
+					if comma := strings.IndexByte(data, ','); comma > 5 {
+						meta := strings.TrimSuffix(data[5:comma], ";base64")
+						if meta != "" {
+							mime = meta
+						}
+						data = data[comma+1:]
+					}
+				}
+				mediaChunks = append(mediaChunks, map[string]any{"mimeType": mime, "data": data})
+			}
 		}
-		if len(parts) == 0 {
-			return nil
+		var out [][]byte
+		if len(mediaChunks) > 0 {
+			b, _ := json.Marshal(map[string]any{
+				"realtimeInput": map[string]any{"mediaChunks": mediaChunks},
+			})
+			out = append(out, b)
 		}
-		role := ev.Item.Role
-		if role == "" {
-			role = "user"
+		if len(parts) > 0 {
+			role := ev.Item.Role
+			if role == "" {
+				role = "user"
+			}
+			b, _ := json.Marshal(map[string]any{
+				"clientContent": map[string]any{
+					"turns": []map[string]any{{
+						"role":  role,
+						"parts": parts,
+					}},
+					"turnComplete": false,
+				},
+			})
+			out = append(out, b)
 		}
-		b, _ := json.Marshal(map[string]any{
-			"clientContent": map[string]any{
-				"turns": []map[string]any{{
-					"role":  role,
-					"parts": parts,
-				}},
-				"turnComplete": false,
-			},
-		})
-		return [][]byte{b}
+		return out
 	case "response.create":
 		b, _ := json.Marshal(map[string]any{
 			"clientContent": map[string]any{

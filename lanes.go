@@ -134,6 +134,12 @@ func (g *keySlotGate) capFor(key string) int {
 	return g.defaultCap
 }
 
+func (g *keySlotGate) setDefaultCap(c int) {
+	g.mu.Lock()
+	g.defaultCap = c
+	g.mu.Unlock()
+}
+
 func (g *keySlotGate) setCap(key, issuer string, cap int, noQueue bool) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -228,6 +234,12 @@ type sessionCap struct {
 	caps       map[string]int
 	out        map[string]int
 	realtime   atomic.Int64
+}
+
+func (s *sessionCap) setDefaultCap(c int) {
+	s.mu.Lock()
+	s.defaultCap = c
+	s.mu.Unlock()
 }
 
 func (s *sessionCap) enter(key string, socket bool) (func(), bool) {

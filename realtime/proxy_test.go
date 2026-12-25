@@ -302,3 +302,17 @@ func TestRealtimeAzureAuthAndDeploymentURL(t *testing.T) {
 		t.Fatalf("azure WS auth mismatch: api-key=%q auth=%q", gotKey, gotAuth)
 	}
 }
+
+func TestRealtimeClearTruncateAndImageFrame(t *testing.T) {
+	tr := newTranslator(qw.PResponses, qw.PGemini, "gemini-2.5-flash")
+	if out := tr.ClientToUpstream([]byte(`{"type":"input_audio_buffer.clear"}`)); len(out) != 1 || !strings.Contains(string(out[0]), "activityEnd") {
+		t.Fatalf("clear mismatch: %s", out)
+	}
+	if out := tr.ClientToUpstream([]byte(`{"type":"conversation.item.truncate"}`)); len(out) != 1 || !strings.Contains(string(out[0]), "activityEnd") {
+		t.Fatalf("truncate mismatch: %s", out)
+	}
+	imgFrames := tr.ClientToUpstream([]byte(`{"type":"conversation.item.create","item":{"type":"message","role":"user","content":[{"type":"input_image","image_url":"data:image/jpeg;base64,/9j/4AAQ"},{"type":"input_text","text":"look"}]}}`))
+	if len(imgFrames) != 2 || !strings.Contains(string(imgFrames[0]), `"mediaChunks"`) || !strings.Contains(string(imgFrames[1]), `"look"`) {
+		t.Fatalf("image+text item mismatch: %s", imgFrames)
+	}
+}
